@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+out/
+dist/
+dist-app/
+dist-electron/
+build/
+release/
+package-out/
+.vite/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+nul
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Database
+*.db
+*.db-journal
+*.db-wal
+
+# TypeScript cache
+*.tsbuildinfo
+
+# Temp files
+tmpclaude-*
+coverage/

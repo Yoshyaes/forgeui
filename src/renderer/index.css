@@ -1,0 +1,52 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-neutral-700;
+  }
+
+  body {
+    @apply bg-neutral-900 text-neutral-100 antialiased;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  /* Custom scrollbar */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-neutral-700 rounded-full;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-neutral-600;
+  }
+
+  /* Disable text selection on UI elements */
+  button, [role="button"] {
+    user-select: none;
+  }
+
+  /* Focus styles */
+  :focus-visible {
+    @apply outline-none ring-2 ring-blue-500 ring-offset-2 ring-offset-neutral-900;
+  }
+}
+
+@layer components {
+  .panel {
+    @apply bg-neutral-900 border-neutral-800;
+  }
+
+  .panel-header {
+    @apply px-3 py-2 border-b border-neutral-800 text-xs font-medium text-neutral-400 uppercase tracking-wider;
+  }
+}

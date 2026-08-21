@@ -1,0 +1,125 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`createWanT2VWorkflow > produces a stable graph for a fixed seed 1`] = `
+{
+  "client_id": "snap-c",
+  "prompt": {
+    "1": {
+      "class_type": "LoadWanVideoT5TextEncoder",
+      "inputs": {
+        "load_device": "offload_device",
+        "model_name": "umt5-xxl-enc-fp8_e4m3fn.safetensors",
+        "precision": "bf16",
+        "quantization": "fp8_e4m3fn",
+      },
+    },
+    "2": {
+      "class_type": "WanVideoTextEncode",
+      "inputs": {
+        "force_offload": true,
+        "negative_prompt": "neg",
+        "positive_prompt": "snap",
+        "t5": [
+          "1",
+          0,
+        ],
+      },
+    },
+    "3": {
+      "class_type": "WanVideoBlockSwap",
+      "inputs": {
+        "blocks_to_swap": 20,
+        "offload_img_emb": false,
+        "offload_txt_emb": false,
+        "vace_blocks_to_swap": 0,
+      },
+    },
+    "4": {
+      "class_type": "WanVideoModelLoader",
+      "inputs": {
+        "attention_mode": "sdpa",
+        "base_precision": "bf16",
+        "block_swap_args": [
+          "3",
+          0,
+        ],
+        "load_device": "offload_device",
+        "model": "Wan2_1-T2V-14B_fp8_e4m3fn.safetensors",
+        "quantization": "fp8_e4m3fn",
+      },
+    },
+    "5": {
+      "class_type": "WanVideoVAELoader",
+      "inputs": {
+        "model_name": "Wan2_1_VAE_bf16.safetensors",
+        "precision": "bf16",
+      },
+    },
+    "6": {
+      "class_type": "WanVideoEmptyEmbeds",
+      "inputs": {
+        "height": 480,
+        "num_frames": 81,
+        "width": 832,
+      },
+    },
+    "7": {
+      "class_type": "WanVideoSampler",
+      "inputs": {
+        "cfg": 6,
+        "force_offload": true,
+        "image_embeds": [
+          "6",
+          0,
+        ],
+        "model": [
+          "4",
+          0,
+        ],
+        "riflex_freq_index": 0,
+        "scheduler": "unipc",
+        "seed": 99,
+        "shift": 5,
+        "steps": 30,
+        "text_embeds": [
+          "2",
+          0,
+        ],
+      },
+    },
+    "8": {
+      "class_type": "WanVideoDecode",
+      "inputs": {
+        "enable_vae_tiling": false,
+        "samples": [
+          "7",
+          0,
+        ],
+        "tile_stride_x": 144,
+        "tile_stride_y": 128,
+        "tile_x": 272,
+        "tile_y": 272,
+        "vae": [
+          "5",
+          0,
+        ],
+      },
+    },
+    "9": {
+      "class_type": "VHS_VideoCombine",
+      "inputs": {
+        "filename_prefix": "ForgeUI_wan",
+        "format": "video/h264-mp4",
+        "frame_rate": 15,
+        "images": [
+          "8",
+          0,
+        ],
+        "loop_count": 0,
+        "pingpong": false,
+        "save_output": true,
+      },
+    },
+  },
+}
+`;
