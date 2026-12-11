@@ -141,6 +141,8 @@ beforeEach(() => {
   promptMock.getStylePreferredFamily.mockReset().mockReturnValue(undefined)
   promptMock.getStudioStyle.mockReset().mockReturnValue(undefined)
 
+  svc.discoverAddresses = () => []
+  svc.studioOrphans.clear()
   svc.ws = null
   svc.wsConnected = false
   svc.promptErrors.clear()
@@ -572,4 +574,106 @@ describe('ComfyUI restarts during a generation', () => {
     expect(seen?.sample).toBe('KSampler')
   })
 
+  describe('the retry collects what ComfyUI finished instead of generating it again', () => {
+    const seedOf = (posted: any): number | undefined => {
+      for (const node of Object.values(posted.prompt) as any[]) {
+        const v = node?.inputs?.seed ?? node?.inputs?.noise_seed
+        if (typeof v === 'number') return v
+      }
+      return undefined
+    }
+    /** First try: both prompts queued, then ComfyUI goes away mid-job. */
+    async function firstTryCutOff(resumeKey: string, seed = 100) {
+      backend.history.p2 = null
+      onPoll = () => {
+        if (calls.history === 2) phase = 'down'
+      }
+      const first = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', seed, batchSize: 2, resumeKey })
+      expect(first.errorCode).toBe('comfy-restarted')
+      expect(backend.prompts).toHaveLength(2)
+      onPoll = () => {}
+    }
+
+    it('ComfyUI kept or restored the queue and finished both: the retry collects them from /history and queues nothing', async () => {
+      await firstTryCutOff('job:restart-test-02')
+      phase = 'back'
+      Object.assign(backend.history, success('p1', 'ForgeUI_studio_00071_.png'), success('p2', 'ForgeUI_studio_00072_.png'))
+
+      // The retry asks for a random seed again; the images it gets back keep their real seeds.
+      const retry = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:restart-test-02' })
+      expect(retry.success).toBe(true)
+      expect(backend.prompts).toHaveLength(2) // no new POST /prompt
+      expect(retry.images.map((i) => [new URL(i.url).searchParams.get('filename'), i.seed])).toEqual([
+        ['ForgeUI_studio_00071_.png', 100],
+        ['ForgeUI_studio_00072_.png', 101],
+      ])
+      const historyUrls = vi.mocked(fetch).mock.calls.map(([url]) => String(url)).filter((url) => url.includes('/history/'))
+      expect(historyUrls.slice(-2)).toEqual(['http://127.0.0.1:8000/history/p1', 'http://127.0.0.1:8000/history/p2'])
+    })
+
+    it('a prompt still in the queue is waited for, not queued twice', async () => {
+      await firstTryCutOff('job:still-queued')
+      phase = 'running' // /queue lists p1 (running) and p2 (pending)
+      let polls = 0
+      onPoll = (kind) => {
+        if (kind === 'history' && ++polls === 6) {
+          Object.assign(backend.history, success('p1', 'ForgeUI_studio_00071_.png'), success('p2', 'ForgeUI_studio_00072_.png'))
+        }
+      }
+      const retry = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:still-queued' })
+      expect(retry.success).toBe(true)
+      expect(retry.images).toHaveLength(2)
+      expect(backend.prompts).toHaveLength(2)
+      expect(svc.studioActive.size).toBe(0)
+    })
+
+    it('only what is really lost is queued again, with its original seed', async () => {
+      await firstTryCutOff('job:half', 100)
+      phase = 'back'
+      Object.assign(backend.history, success('p1', 'ForgeUI_studio_00071_.png')) // p2 is gone: a real restart
+      const retry = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', seed: 555, batchSize: 2, resumeKey: 'job:half' })
+      expect(retry.success).toBe(true)
+      expect(backend.prompts).toHaveLength(3)
+      expect(seedOf(backend.prompts[2])).toBe(101)
+      expect(retry.images.map((i) => i.seed)).toEqual([100, 101])
+    })
+
+    it('a real restart lost everything: the retry generates both again with the original seeds', async () => {
+      await firstTryCutOff('job:all-lost', 100)
+      phase = 'back'
+      const retry = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:all-lost' })
+      expect(retry.success).toBe(true)
+      expect(backend.prompts.slice(2).map(seedOf)).toEqual([100, 101])
+    })
+
+    it("another run never picks up this run's prompts, and a key is used once", async () => {
+      await firstTryCutOff('run:A')
+      phase = 'back'
+      Object.assign(backend.history, success('p1', 'ForgeUI_studio_00071_.png'), success('p2', 'ForgeUI_studio_00072_.png'))
+      await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'run:B' })
+      expect(backend.prompts).toHaveLength(4)
+      await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2 })
+      expect(backend.prompts).toHaveLength(6)
+      await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'run:A' })
+      expect(backend.prompts).toHaveLength(6) // collected p1 and p2
+      await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'run:A' })
+      expect(backend.prompts).toHaveLength(8) // the key was used up
+    })
+
+    it('forgets cut-off prompts after an hour', async () => {
+      await firstTryCutOff('job:old')
+      svc.studioOrphans.get('job:old').savedAt -= 61 * 60 * 1000
+      phase = 'back'
+      Object.assign(backend.history, success('p1', 'ForgeUI_studio_00071_.png'), success('p2', 'ForgeUI_studio_00072_.png'))
+      await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:old' })
+      expect(backend.prompts).toHaveLength(4)
+    })
+
+    it('a run that finished normally leaves nothing behind', async () => {
+      Object.assign(backend.history, success('p1', 'ForgeUI_studio_00001_.png'))
+      const ok = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', seed: 1, resumeKey: 'run:fine' })
+      expect(ok.success).toBe(true)
+      expect(svc.studioOrphans.size).toBe(0)
+    })
+  })
 })

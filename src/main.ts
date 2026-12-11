@@ -126,14 +126,28 @@ let jobQueue: JobQueue | null = null;
 let studioCallsInFlight = 0;
 let comfyHealth: ComfyHealthMonitor | null = null;
 
+/**
+ * Status the window shows (the ComfyUI light, the job chip): send it and ask for a full
+ * repaint. A GPU driver reset (Windows logs nvlddmkm event 153; quitting Comfy Desktop
+ * mid-generation can cause one) can leave the window showing an old frame while the page
+ * keeps running, so a change on screen must not depend on something else redrawing.
+ */
+function sendAndRepaint(channel: string, payload: unknown): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send(channel, payload);
+    mainWindow.webContents.invalidate?.();
+  } catch {
+    // The page is gone (reloading or closing); it reads the current state when it loads.
+  }
+}
+
 export function getComfyHealth(): ComfyHealthMonitor {
   if (!comfyHealth) {
     comfyHealth = new ComfyHealthMonitor({
       probe: () => comfyuiService.probeHealth(),
       isBusy: () => studioCallsInFlight > 0 || comfyuiService.hasActiveStudioWork() || Boolean(jobQueue?.getStatus().running),
-      onChange: (health) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('comfyui:health', health);
-      },
+      onChange: (health) => sendAndRepaint('comfyui:health', health),
       onReconnect: () => comfyuiService.onServerBack(),
     });
   }
@@ -151,7 +165,7 @@ export function getJobQueue(): JobQueue {
       run: (payload) => jobBridge.run(payload),
       isComfyConnected: async () => (await getComfyHealth().checkNow()).connected,
       onStatus: (status) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('jobs:status', status);
+        sendAndRepaint('jobs:status', status);
         comfyHealth?.poke();
       },
     });
@@ -1199,6 +1213,18 @@ if (!process.env.VITEST) {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
+    }
+  });
+
+  // Chromium restarts its GPU process after a crash or a driver reset, but the window can
+  // keep showing its last frame. Log it, and repaint once the new GPU process is up.
+  app.on('child-process-gone', (_event, details) => {
+    if (details.type !== 'GPU') return;
+    console.warn(`[window] The GPU process stopped (${details.reason}, exit code ${details.exitCode}); repainting the window.`);
+    for (const delay of [500, 2000, 5000]) {
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.invalidate();
+      }, delay);
     }
   });
 

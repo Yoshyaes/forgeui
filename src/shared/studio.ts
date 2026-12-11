@@ -68,6 +68,14 @@ export interface StudioGenerateRequest {
   /** Images per request, 1-4. Each gets its own seed (seed, seed+1, ...). */
   batchSize?: number
 
+  /**
+   * Names one logical run across retries (the job id for job-folder runs, the run id for the
+   * panel). When a run with this key was cut off by a ComfyUI restart, the next run with the
+   * same key first collects the original prompts' images from /history (or waits for them if
+   * they are still queued) and only queues what is really lost, with the original seeds.
+   */
+  resumeKey?: string
+
   /** Second pass at higher resolution. true = engine defaults. */
   hiresFix?: boolean | { scale?: number; denoise?: number }
   /** Model upscale applied after generation. */

@@ -214,7 +214,10 @@ export const useStudioSession = create<StudioSessionState>((set, get) => {
       const startedAt = Date.now()
       set({ isGenerating: true, startedAt, activeToken: token, activeRequest: request, progress: null, loadingSince: null, ...clearedFailure, notice: null })
 
-      let sent = request
+      // One key per logical run, kept across retries: a job's retry and the panel's Retry reuse it,
+      // so the engine can collect images ComfyUI finished before it went away.
+      const resumeKey = request.resumeKey ?? (options.jobId ? `job:${options.jobId}` : `run:${startedAt}-${token}`)
+      let sent: StudioGenerateRequest = { ...request, resumeKey }
       let result: StudioGenerateResult
       try {
         if (!api?.generateStudio) throw new Error('The generation engine is not available in this window.')
@@ -247,9 +250,11 @@ export const useStudioSession = create<StudioSessionState>((set, get) => {
       const stillActive = get().activeToken === token
 
       if (images.length > 0) {
+        // Variations of this run are new runs: they must not carry its resume key.
+        const { resumeKey: _resumeKey, ...runRequest } = sent
         const run: StudioRun = {
           id: nextRunId(),
-          request: sent,
+          request: runRequest,
           result,
           images: images.map(img => ({ url: img.url, seed: img.seed, width: img.width, height: img.height, saveState: 'unsaved' as SaveState })),
           durationMs: Date.now() - startedAt,
@@ -274,7 +279,7 @@ export const useStudioSession = create<StudioSessionState>((set, get) => {
           error,
           errorCode: errorCode ?? null,
           // A job's retry belongs to the job folder; a second, manual run would duplicate it.
-          retryRequest: errorCode && RETRYABLE.has(errorCode) && !options.jobId ? request : null,
+          retryRequest: errorCode && RETRYABLE.has(errorCode) && !options.jobId ? { ...request, resumeKey } : null,
           failedJob: options.jobId ? { id: options.jobId, attempt: options.jobAttempt ?? 1 } : null,
         })
         return { run: null, error, ...(errorCode ? { errorCode } : {}) }

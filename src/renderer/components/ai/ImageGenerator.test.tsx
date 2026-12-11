@@ -85,6 +85,8 @@ describe('request built from UI state', () => {
       width: 1024,
       height: 1024,
       batchSize: 1,
+      // Names this run across retries; see studioSession.
+      resumeKey: expect.stringMatching(/^run:/),
     })
     expect(screen.getByRole('radio', { name: 'Literal' })).toBeChecked()
   })

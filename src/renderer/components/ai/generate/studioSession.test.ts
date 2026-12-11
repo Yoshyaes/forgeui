@@ -51,13 +51,36 @@ describe('studio session: ComfyUI restarts and failures', () => {
     const request = { prompt: 'a fox', quality: 'draft' } as any
     const outcome = await store().generate(request)
     expect(outcome).toMatchObject({ run: null, error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted' })
-    expect(store()).toMatchObject({ error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted', retryRequest: request, failedJob: null })
+    const first = api.comfyui.generateStudio.mock.calls[0][0]
+    expect(first).toEqual({ ...request, resumeKey: expect.stringMatching(/^run:/) })
+    expect(store()).toMatchObject({ error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted', retryRequest: first, failedJob: null })
 
     await store().retry()
     expect(api.comfyui.generateStudio).toHaveBeenCalledTimes(2)
-    expect(api.comfyui.generateStudio.mock.calls[1][0]).toEqual(request)
+    // Same request and the same resume key, so the engine can collect what ComfyUI finished meanwhile.
+    expect(api.comfyui.generateStudio.mock.calls[1][0]).toEqual(first)
     expect(store()).toMatchObject({ error: null, errorCode: null, retryRequest: null })
     expect(store().runs).toHaveLength(1)
+    // The kept run's request has no resume key, so a variation of it is a new run.
+    expect(store().runs[0].request).not.toHaveProperty('resumeKey')
+  })
+
+  it('gives every new panel run its own resume key', async () => {
+    api.comfyui.generateStudio.mockResolvedValue(restarted)
+    await store().generate({ prompt: 'a fox' } as any)
+    await store().generate({ prompt: 'a fox' } as any)
+    const [a, b] = api.comfyui.generateStudio.mock.calls.map((c: any[]) => c[0].resumeKey)
+    expect(a).toMatch(/^run:/)
+    expect(b).toMatch(/^run:/)
+    expect(a).not.toBe(b)
+  })
+
+  it("keys a job-folder run by the job id, so the job's retry finds what the first try left", async () => {
+    api.comfyui.generateStudio.mockResolvedValue(restarted)
+    await store().generate({ prompt: 'a fox' } as any, { jobId: 'restart-test-02', jobAttempt: 1 })
+    await store().generate({ prompt: 'a fox' } as any, { jobId: 'restart-test-02', jobAttempt: 2 })
+    const keys = api.comfyui.generateStudio.mock.calls.map((c: any[]) => c[0].resumeKey)
+    expect(keys).toEqual(['job:restart-test-02', 'job:restart-test-02'])
   })
 
   it('offers Retry when ComfyUI was offline, but not for other errors', async () => {

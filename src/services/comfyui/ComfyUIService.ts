@@ -29,6 +29,7 @@ import {
 } from './StudioEngine'
 import { compileStudioPrompt, expandPromptWithLLM, getStylePreferredFamily } from '../ai/StudioPrompt'
 import { getStudioStyle } from '../ai/StudioStyles'
+import { discoverComfyDesktopAddresses, type DiscoveredComfyAddress } from './comfyDesktopPorts'
 
 const OLLAMA_URL = 'http://127.0.0.1:11434'
 /** Per-image wait budget. Generous: a cold model load on a GPU shared with Ollama can take minutes. */
@@ -39,8 +40,8 @@ const STUDIO_TIMEOUT_MS: Record<StudioQuality, number> = {
   ultra: 30 * 60 * 1000,
 }
 
-// Default URLs to try - 127.0.0.1 is more reliable on Windows
-// Check common ports: 8188 (default), 8000 (Comfy Desktop legacy), 8001 (Comfy Desktop)
+// Fallback list, tried after the ports Comfy Desktop's own files name (comfyDesktopPorts.ts).
+// 127.0.0.1 is more reliable on Windows. 8188 (default), 8000 (Comfy Desktop legacy), 8001 (Comfy Desktop)
 const COMFYUI_HOSTS = [
   { host: '127.0.0.1', port: 8188 },
   { host: '127.0.0.1', port: 8001 },
@@ -234,8 +235,28 @@ export interface GenerationProgress {
 
 export type ProgressCallback = (progress: GenerationProgress) => void
 
+/** An image ComfyUI reports in /history outputs. */
+type StudioImageRef = { filename: string; subfolder?: string; type?: string }
+
+/** One image of a Studio batch: its prompt, seed and output shape. */
+interface StudioJob {
+  index: number
+  promptId: string
+  seed: number
+  saveNodeId: string
+  width: number
+  height: number
+  /** Already finished before this run started (collected from /history). */
+  images?: StudioImageRef[]
+}
+
+/** A prompt a ComfyUI restart cut off, kept for the retry. */
+type StudioOrphan = Omit<StudioJob, 'images'>
+
 class ComfyUIService {
   private mainWindow: BrowserWindow | null = null
+  /** Reads the port Comfy Desktop chose from its own files. Replaced in tests. */
+  private discoverAddresses: () => DiscoveredComfyAddress[] = () => discoverComfyDesktopAddresses()
   private clientId: string = ''
   private ws: WebSocket | null = null
   private baseUrl: string = 'http://127.0.0.1:8188'
@@ -549,23 +570,42 @@ class ComfyUIService {
     })
   }
 
-  /** Hosts to try, the one that answered last time first. */
-  private hostOrder(): Array<{ host: string; port: number }> {
-    let current: { host: string; port: number } | null = null
+  /** The address that answered last, or null if baseUrl does not parse. */
+  private currentHost(): { host: string; port: number } | null {
     try {
       const url = new URL(this.baseUrl)
-      current = { host: url.hostname, port: Number(url.port) || 80 }
+      return { host: url.hostname, port: Number(url.port) || 80 }
     } catch {
-      current = null
+      return null
     }
-    if (!current) return [...COMFYUI_HOSTS]
-    return [current, ...COMFYUI_HOSTS.filter((h) => !(h.host === current!.host && h.port === current!.port))]
+  }
+
+  /**
+   * Full detection order: the ports Comfy Desktop's own files name (it moves to another
+   * port when its usual one is taken), then the fixed list. Read fresh on every call.
+   */
+  private detectionOrder(skip: { host: string; port: number } | null): Array<{ host: string; port: number; source?: string }> {
+    let discovered: DiscoveredComfyAddress[] = []
+    try {
+      discovered = this.discoverAddresses()
+    } catch {
+      discovered = []
+    }
+    const seen = new Set<string>(skip ? [`${skip.host}:${skip.port}`] : [])
+    const order: Array<{ host: string; port: number; source?: string }> = []
+    for (const h of [...discovered, ...COMFYUI_HOSTS]) {
+      const key = `${h.host}:${h.port}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      order.push(h)
+    }
+    return order
   }
 
   /** Switch to the host that answered. A socket bound to the old host is closed so it reconnects. */
-  private adoptBaseUrl(url: string): void {
+  private adoptBaseUrl(url: string, source?: string): void {
     if (url === this.baseUrl) return
-    console.log(`[ComfyUI] Found at ${url} (was ${this.baseUrl})`)
+    console.log(`[ComfyUI] Found at ${url} (was ${this.baseUrl})${source ? `, from Comfy Desktop's ${source}` : ''}`)
     this.baseUrl = url
     this.studioCapabilities = null
     if (this.ws) {
@@ -582,14 +622,19 @@ class ComfyUIService {
   }
 
   /**
-   * Is ComfyUI reachable? Tries the last host that answered, then the others, and
-   * switches to whichever answers. Logs nothing: the health monitor logs changes.
+   * Is ComfyUI reachable? Tries the address that answered last; if that fails, runs full
+   * detection again (Comfy Desktop's own files, then the fixed list) and switches to
+   * whichever answers. Logs nothing: the health monitor logs changes.
    */
   async probeHealth(timeoutMs: number = 2000): Promise<{ connected: boolean; url?: string }> {
-    for (const { host, port } of this.hostOrder()) {
+    const current = this.currentHost()
+    if (current && (await this.httpGet(current.host, current.port, '/system_stats', timeoutMs, true)).ok) {
+      return { connected: true, url: this.baseUrl }
+    }
+    for (const { host, port, source } of this.detectionOrder(current)) {
       const result = await this.httpGet(host, port, '/system_stats', timeoutMs, true)
       if (result.ok) {
-        this.adoptBaseUrl(`http://${host}:${port}`)
+        this.adoptBaseUrl(`http://${host}:${port}`, source)
         return { connected: true, url: this.baseUrl }
       }
     }
@@ -599,7 +644,7 @@ class ComfyUIService {
   async checkConnection(): Promise<{ connected: boolean; models?: string[]; error?: string }> {
     const health = await this.probeHealth(3000)
     if (!health.connected) {
-      return { connected: false, error: 'ComfyUI not reachable at ports 8188, 8001 or 8000' }
+      return { connected: false, error: "ComfyUI not reachable at Comfy Desktop's port or at 8188, 8001 or 8000" }
     }
     let models: string[] = []
     try {
@@ -3876,6 +3921,63 @@ class ComfyUIService {
   private studioCancelled: Set<string> = new Set()
   /** promptId -> { nodeId: class_type } for the Studio workflows in flight, so progress can say what a node is. */
   private studioNodeTypes: Map<string, Record<string, string>> = new Map()
+  /**
+   * Prompts of runs that a ComfyUI restart cut off, by the request's resumeKey. The next run
+   * with the same key collects them from /history (or waits for them) instead of generating
+   * them again. Kept for an hour.
+   */
+  private studioOrphans: Map<string, { savedAt: number; prompts: StudioOrphan[] }> = new Map()
+  private readonly STUDIO_ORPHAN_TTL_MS = 60 * 60 * 1000
+
+  private keepStudioOrphans(key: string, prompts: StudioOrphan[]): void {
+    this.pruneStudioOrphans()
+    this.studioOrphans.set(key, { savedAt: Date.now(), prompts })
+  }
+
+  private takeStudioOrphans(key: string): StudioOrphan[] {
+    this.pruneStudioOrphans()
+    const entry = this.studioOrphans.get(key)
+    this.studioOrphans.delete(key)
+    return entry?.prompts ?? []
+  }
+
+  private pruneStudioOrphans(): void {
+    const now = Date.now()
+    for (const [key, entry] of this.studioOrphans) {
+      if (now - entry.savedAt > this.STUDIO_ORPHAN_TTL_MS) this.studioOrphans.delete(key)
+    }
+  }
+
+  /**
+   * Where is a prompt from before ComfyUI went away? 'done' with its images (ComfyUI kept or
+   * restored it and finished it), 'queued' (still waiting or running), or 'lost'.
+   */
+  private async findStudioPrompt(
+    promptId: string,
+    saveNodeId: string
+  ): Promise<{ state: 'done'; images: StudioImageRef[] } | { state: 'queued' } | { state: 'lost' }> {
+    const history = await this.fetchJsonState(`${this.baseUrl}/history/${encodeURIComponent(promptId)}`, 10000)
+    const entry = history.state === 'ok' ? history.data?.[promptId] : undefined
+    const images = entry?.outputs?.[saveNodeId]?.images
+    if (Array.isArray(images) && images.length > 0) return { state: 'done', images }
+    // In the history without an image: it failed or was interrupted, so it has to run again.
+    if (entry) return { state: 'lost' }
+    const queue = await this.fetchJsonState(`${this.baseUrl}/queue`, 10000)
+    if (queue.state === 'ok') {
+      const entries = [...(queue.data?.queue_running ?? []), ...(queue.data?.queue_pending ?? [])]
+      if (entries.some((q: any) => q?.prompt_id === promptId || q?.[1] === promptId)) return { state: 'queued' }
+    }
+    return { state: 'lost' }
+  }
+
+  private recordNodeTypes(promptId: string, prompt: Record<string, unknown>): void {
+    const types: Record<string, string> = {}
+    for (const [nodeId, node] of Object.entries(prompt)) {
+      const classType = (node as { class_type?: unknown })?.class_type
+      if (typeof classType === 'string') types[nodeId] = classType
+    }
+    this.studioNodeTypes.set(promptId, types)
+  }
 
   private nodeTypeOf(promptId: string, nodeId: string): { currentNodeType?: string } {
     const type = this.studioNodeTypes.get(promptId)?.[nodeId]
@@ -4007,12 +4109,7 @@ class ComfyUIService {
         return { error }
       }
       if (batch) this.studioBatch.set(body.prompt_id, batch)
-      const types: Record<string, string> = {}
-      for (const [nodeId, node] of Object.entries(prompt)) {
-        const classType = (node as { class_type?: unknown })?.class_type
-        if (typeof classType === 'string') types[nodeId] = classType
-      }
-      this.studioNodeTypes.set(body.prompt_id, types)
+      this.recordNodeTypes(body.prompt_id, prompt)
       this.notifyProgress(body.prompt_id, { promptId: body.prompt_id, status: 'queued' })
       return { promptId: body.prompt_id }
     } catch (error) {
@@ -4206,20 +4303,46 @@ class ComfyUIService {
       // reported for it (a latent batch shares one seed), and a failure part-way
       // through a batch does not lose the images that already finished.
       const firstSeed = resolveStudioSeed(request.seed)
-      const jobs: Array<{ promptId: string; seed: number; saveNodeId: string; width: number; height: number }> = []
+      const resumeKey = typeof request.resumeKey === 'string' && request.resumeKey.trim() ? request.resumeKey : undefined
+      // Prompts an earlier try of this run left behind when ComfyUI went away.
+      const orphans = resumeKey ? this.takeStudioOrphans(resumeKey) : []
+      const jobs: StudioJob[] = []
       let queueError: string | undefined
+      let resumed = 0
       for (let i = 0; i < plan.batchSize; i++) {
-        const seed = firstSeed + i
+        const orphan = orphans.find((o) => o.index === i)
+        // A prompt that has to run again keeps its original seed.
+        const seed = orphan?.seed ?? firstSeed + i
         const built = buildStudioWorkflow(
           planToWorkflowSpec(plan, { positive: prompts.positive, negative: prompts.negative, seed, initImageFilename })
         )
+        const shape = { index: i, seed, saveNodeId: built.saveNodeId, width: built.outputWidth, height: built.outputHeight }
+        if (orphan && orphan.saveNodeId === shape.saveNodeId && orphan.width === shape.width && orphan.height === shape.height) {
+          const found = await this.findStudioPrompt(orphan.promptId, orphan.saveNodeId)
+          if (found.state === 'done') {
+            jobs.push({ ...shape, promptId: orphan.promptId, images: found.images })
+            resumed++
+            continue
+          }
+          if (found.state === 'queued') {
+            jobs.push({ ...shape, promptId: orphan.promptId })
+            this.studioActive.add(orphan.promptId)
+            this.studioBatch.set(orphan.promptId, { batchIndex: i, batchTotal: plan.batchSize })
+            this.recordNodeTypes(orphan.promptId, built.prompt)
+            resumed++
+            continue
+          }
+        }
         const queued = await this.queueStudioPrompt(built.prompt, { batchIndex: i, batchTotal: plan.batchSize })
         if ('error' in queued) {
           queueError = queued.error
           break
         }
-        jobs.push({ promptId: queued.promptId, seed, saveNodeId: built.saveNodeId, width: built.outputWidth, height: built.outputHeight })
+        jobs.push({ ...shape, promptId: queued.promptId })
         this.studioActive.add(queued.promptId)
+      }
+      if (resumed > 0) {
+        console.log(`[ComfyUI] Picked up ${resumed} of ${plan.batchSize} image(s) from before ComfyUI went away; not generating them again.`)
       }
       if (jobs.length === 0) return fail(queueError ?? 'ComfyUI rejected the workflow.', described)
 
@@ -4227,17 +4350,24 @@ class ComfyUIService {
       const images: StudioImage[] = []
       const errors: string[] = queueError ? [queueError] : []
       let lostToRestart = false
+      const cutOff: StudioOrphan[] = []
       for (const job of jobs) {
         // A restart loses every prompt still queued, so there is nothing left to wait for.
-        const outcome = lostToRestart
-          ? { error: COMFY_RESTARTED_MESSAGE, restarted: true }
-          : await this.waitForStudioImages(job.promptId, job.saveNodeId, timeoutMs)
+        const outcome = job.images
+          ? { images: job.images }
+          : lostToRestart
+            ? { error: COMFY_RESTARTED_MESSAGE, restarted: true }
+            : await this.waitForStudioImages(job.promptId, job.saveNodeId, timeoutMs)
         this.studioBatch.delete(job.promptId)
         this.studioActive.delete(job.promptId)
         this.studioCancelled.delete(job.promptId)
         this.studioNodeTypes.delete(job.promptId)
         if ('error' in outcome) {
-          if ('restarted' in outcome && outcome.restarted) lostToRestart = true
+          if ('restarted' in outcome && outcome.restarted) {
+            lostToRestart = true
+            const { images: _none, ...orphan } = job
+            cutOff.push(orphan)
+          }
           errors.push(outcome.error)
           continue
         }
@@ -4250,6 +4380,9 @@ class ComfyUIService {
           })
         }
       }
+
+      // Remember what the restart cut off, so a retry of this run can collect it.
+      if (resumeKey && cutOff.length > 0) this.keepStudioOrphans(resumeKey, cutOff)
 
       if (images.length === 0) return fail(errors[0] ?? 'ComfyUI produced no image.', described)
       if (errors.length > 0) {

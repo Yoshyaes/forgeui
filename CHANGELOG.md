@@ -6,6 +6,8 @@
 
 - When a `gameAsset` job leaves out `aspectRatio`, use the asset type's own shape.
 - Write the atlas JSON next to sprite sheet PNGs.
+- Retry the missing images when a restart cuts a batch short. Today a batch that lost some
+  images to a restart counts as a success with fewer images, and is not retried.
 
 ### Phase 4: ComfyUI restarts, slow model loads and out-of-memory
 
@@ -45,6 +47,37 @@
 - Out-of-memory detection no longer matches every error that mentions CUDA. In the Game
   Asset Studio it also matched any "alloc", or "oom" inside a word.
 - A socket that had been replaced could reset the state of the live one when it closed.
+
+### Phase 4 follow-up: a real Comfy Desktop quit and relaunch
+
+**Added**
+
+- ForgeUI reads the port Comfy Desktop chose from Desktop's own files under
+  `%APPDATA%\Comfy Desktop`. Desktop moves to another port when its usual one is still
+  taken (`portConflict: "auto"`). Files read, newest first:
+  - `comfy-procs\*.json`
+  - `port-locks\port-N.json`
+  - `--port` in `installations.json`
+  - the last "To see the GUI go to" line in `logs\app.log`
+  - the older Desktop's `ComfyUI\logs` and `comfy.settings.json`
+
+  The fixed list (8188, 8001, 8000) is still tried after those.
+- A retry collects what ComfyUI already did. A run cut off by a restart remembers its
+  prompts for an hour. The retry first looks each one up by its original id: images in
+  `/history` are collected, a prompt still in `/queue` is waited for, and only what is
+  really gone is queued again, with its original seed. This covers the job folder's
+  automatic retry and the panel's Retry. The log says "Picked up N of M image(s) from
+  before ComfyUI went away".
+- The main process logs when Chromium's GPU process stops. Windows logs NVIDIA event 153
+  when a driver reset takes it down, for example when Comfy Desktop is quit mid-generation.
+
+**Changed**
+
+- When the last address that answered fails, every health check runs full detection again:
+  Desktop's files, then the fixed list. Desktop's files are read only then, not on every
+  check.
+- The status light and the job chip ask the window to repaint whenever they change. After a
+  GPU process stop, the window is repainted again 0.5, 2 and 5 seconds later.
 
 ### Known issues
 

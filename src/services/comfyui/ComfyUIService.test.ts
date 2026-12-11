@@ -76,7 +76,8 @@ beforeEach(() => {
   httpMock.calls.length = 0
   vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
   vi.stubGlobal('fetch', vi.fn())
-  // Reset singleton state between tests.
+  // Reset singleton state between tests. Never read the real Comfy Desktop files from a test.
+  svc.discoverAddresses = () => []
   svc.ws = null
   svc.wsConnected = false
   svc.progressCallbacks.clear()
@@ -195,6 +196,69 @@ describe('probeHealth (the health monitor\'s check)', () => {
     })
     expect(await comfyuiService.checkConnection()).toEqual({ connected: true, models: ['m.safetensors'] })
     expect(httpMock.calls).toEqual(['127.0.0.1:8000/system_stats', '127.0.0.1:8000/object_info/CheckpointLoaderSimple'])
+  })
+
+  it('when the last address fails, runs full detection: finds ComfyUI on the port Comfy Desktop wrote down', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    // Desktop came back on a port outside the fixed list (its port was still taken).
+    const discover = vi.fn(() => [{ host: '127.0.0.1', port: 8002, source: 'comfy-procs/inst-1.json' }])
+    svc.discoverAddresses = discover
+    httpMock.responders.set('127.0.0.1:8002/system_stats', { statusCode: 200, body: '{}' })
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: true, url: 'http://127.0.0.1:8002' })
+    expect(httpMock.calls).toEqual(['127.0.0.1:8000/system_stats', '127.0.0.1:8002/system_stats'])
+    expect(discover).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(console.log)).toHaveBeenCalledWith(
+      "[ComfyUI] Found at http://127.0.0.1:8002 (was http://127.0.0.1:8000), from Comfy Desktop's comfy-procs/inst-1.json"
+    )
+  })
+
+  it("does not read Comfy Desktop's files while the last address answers", async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    const discover = vi.fn(() => [{ host: '127.0.0.1', port: 8002, source: 'x' }])
+    svc.discoverAddresses = discover
+    httpMock.responders.set('127.0.0.1:8000/system_stats', { statusCode: 200, body: '{}' })
+    await comfyuiService.probeHealth()
+    expect(discover).not.toHaveBeenCalled()
+  })
+
+  it("falls back to the fixed list when Desktop's files name nothing that answers, and tries each address once", async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    svc.discoverAddresses = () => [
+      { host: '127.0.0.1', port: 8002, source: 'a' },
+      { host: '127.0.0.1', port: 8000, source: 'b' }, // the address that just failed
+      { host: '127.0.0.1', port: 8188, source: 'c' }, // also in the fixed list
+    ]
+    httpMock.responders.set('127.0.0.1:8001/system_stats', { statusCode: 200, body: '{}' })
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: true, url: 'http://127.0.0.1:8001' })
+    expect(httpMock.calls).toEqual([
+      '127.0.0.1:8000/system_stats',
+      '127.0.0.1:8002/system_stats',
+      '127.0.0.1:8188/system_stats',
+      '127.0.0.1:8001/system_stats',
+    ])
+  })
+
+  it('re-reads the Desktop files on every failed check, so a relaunch on a new port is found on the next one', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    let desktopPort: number | null = null
+    const discover = vi.fn(() => (desktopPort ? [{ host: '127.0.0.1', port: desktopPort, source: 'comfy-procs/inst-1.json' }] : []))
+    svc.discoverAddresses = discover
+    // Comfy Desktop is quitting: nothing answers anywhere.
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: false })
+    // It is back, on 8004 because 8000 was still held by the old process.
+    desktopPort = 8004
+    httpMock.responders.set('127.0.0.1:8004/system_stats', { statusCode: 200, body: '{}' })
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: true, url: 'http://127.0.0.1:8004' })
+    expect(discover).toHaveBeenCalledTimes(2)
+  })
+
+  it('a broken discovery does not break the check', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    svc.discoverAddresses = () => {
+      throw new Error('EACCES')
+    }
+    httpMock.responders.set('127.0.0.1:8001/system_stats', { statusCode: 200, body: '{}' })
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: true, url: 'http://127.0.0.1:8001' })
   })
 
   it('moves an open socket to the new host', async () => {
