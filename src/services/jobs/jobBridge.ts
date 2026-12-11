@@ -41,6 +41,13 @@ export function sanitizeOutcome(raw: unknown): JobRunOutcome {
   })
   if (images.length === 0) return { ok: false, error: 'The job finished without an image.' }
   const model = FAMILIES.find(f => f === o.model)
+  const inc = (typeof o.incomplete === 'object' && o.incomplete !== null ? o.incomplete : null) as Record<string, unknown> | null
+  const missing = num(inc?.missing)
+  const total = num(inc?.total)
+  const incomplete =
+    inc?.errorCode === 'comfy-restarted' && missing !== undefined && total !== undefined && Number.isInteger(missing) && Number.isInteger(total) && missing >= 1 && missing <= 4 && total >= missing && total <= 4
+      ? { missing, total, errorCode: 'comfy-restarted' as const }
+      : undefined
   return {
     ok: true,
     images,
@@ -50,6 +57,7 @@ export function sanitizeOutcome(raw: unknown): JobRunOutcome {
     ...(str(o.checkpoint, 500) ? { checkpoint: str(o.checkpoint, 500) } : {}),
     warnings: (Array.isArray(o.warnings) ? o.warnings : []).flatMap(w => (typeof w === 'string' ? [w.slice(0, 2000)] : [])).slice(0, 50),
     durationMs: num(o.durationMs) ?? 0,
+    ...(incomplete ? { incomplete } : {}),
   }
 }
 

@@ -164,6 +164,12 @@ export function getJobQueue(): JobQueue {
       galleryRoots: [images],
       run: (payload) => jobBridge.run(payload),
       isComfyConnected: async () => (await getComfyHealth().checkNow()).connected,
+      // An image that finished just before ComfyUI restarted never reached the gallery; the job
+      // folder reads it back from ComfyUI (JobQueue passes only loopback /view URLs).
+      fetchImage: async (url) => {
+        const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+        return res.ok ? Buffer.from(await res.arrayBuffer()) : null;
+      },
       onStatus: (status) => {
         sendAndRepaint('jobs:status', status);
         comfyHealth?.poke();

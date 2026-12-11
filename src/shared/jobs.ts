@@ -4,7 +4,7 @@
  *
  * A job is a JSON file dropped into Documents\ForgeUI\jobs\inbox\. See jobs\README.md.
  */
-import type { StudioErrorCode, StudioModelFamily, StudioQuality } from './studio'
+import type { StudioErrorCode, StudioIncomplete, StudioModelFamily, StudioQuality } from './studio'
 
 export interface JobGameAsset {
   /** An asset type id from src/renderer/lib/gameassets/assetTypes.ts, e.g. "character-sprite". */
@@ -68,6 +68,8 @@ export type JobRunOutcome =
       checkpoint?: string
       warnings: string[]
       durationMs: number
+      /** A ComfyUI restart cut the batch short; the job generates the missing images once it is back. */
+      incomplete?: StudioIncomplete
     }
   | { ok: false; error: string; errorCode?: StudioErrorCode }
 

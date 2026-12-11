@@ -128,6 +128,17 @@ export interface StudioGenerateResult {
   error?: string
   /** What kind of failure `error` is, when the engine can tell. */
   errorCode?: StudioErrorCode
+  /**
+   * A ComfyUI restart cut the batch short: the images returned are real, but `missing` of the
+   * batch's `total` were lost. The same request with the same resumeKey generates only those.
+   */
+  incomplete?: StudioIncomplete
+}
+
+export interface StudioIncomplete {
+  missing: number
+  total: number
+  errorCode: 'comfy-restarted'
 }
 
 /**

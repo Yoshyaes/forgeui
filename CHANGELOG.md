@@ -6,8 +6,6 @@
 
 - When a `gameAsset` job leaves out `aspectRatio`, use the asset type's own shape.
 - Write the atlas JSON next to sprite sheet PNGs.
-- Retry the missing images when a restart cuts a batch short. Today a batch that lost some
-  images to a restart counts as a success with fewer images, and is not retried.
 
 ### Phase 4: ComfyUI restarts, slow model loads and out-of-memory
 
@@ -78,6 +76,31 @@
   check.
 - The status light and the job chip ask the window to repaint whenever they change. After a
   GPU process stop, the window is repainted again 0.5, 2 and 5 seconds later.
+
+### A restart that cuts a batch short
+
+**Changed**
+
+- A batch that lost some of its images to a restart is no longer a plain success with fewer
+  images. The engine returns the images it has plus `incomplete: { missing, total }`, and
+  remembers which images already came back.
+- Job folder: once ComfyUI is back, the job runs once more and only the missing images are
+  generated. All images go to the one `done\<id>` folder, and `result.json` has
+  `attempts: 2`. If ComfyUI does not come back in time, or the second try fails, the job still
+  finishes with the images it has: `result.json` gets `missing: N` and a warning saying why.
+  A partial batch is never tried a third time.
+- Generate panel: the alert says "1 of 2 images are missing. Retry generates only those."
+  Retry reuses the run's resume key, so the images already shown are not generated again.
+  For a job run the alert says the job will generate them once ComfyUI is back.
+
+**Fixed**
+
+- An image that finished just before ComfyUI went down was lost from the job folder: the
+  window could not download it for the gallery while ComfyUI was down, so the done folder
+  had no copy to write ("the gallery did not keep a local copy of it"). Before writing
+  `done\<id>`, the job queue now reads such an image again from ComfyUI's `/view`. It
+  only reads from loopback addresses and only accepts PNGs. Once the retry is back, the
+  window also caches that image for its gallery record.
 
 ### Known issues
 

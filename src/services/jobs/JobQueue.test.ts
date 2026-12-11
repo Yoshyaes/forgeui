@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ensureJobFolders, isComfyRestartError, jobPaths, JobQueue, sniffImageType, type JobPaths } from './JobQueue'
+import { ensureJobFolders, isComfyRestartError, isLocalComfyViewUrl, jobPaths, JobQueue, mergeAttempts, sniffImageType, type JobPaths } from './JobQueue'
 import { JOB_README_MARKER } from './jobReadme'
 import type { JobFolderStatus, JobRunOutcome, JobRunPayload } from '../../shared/jobs'
 
@@ -454,6 +454,146 @@ describe('JobQueue: ComfyUI restarts', () => {
     await queue.drain()
     expect(run).not.toHaveBeenCalled()
     expect(inbox()).toEqual(['a.json'])
+  })
+})
+
+describe('isLocalComfyViewUrl', () => {
+  it('accepts only http /view URLs on this machine', () => {
+    expect(isLocalComfyViewUrl('http://127.0.0.1:8000/view?filename=a.png&type=output')).toBe(true)
+    expect(isLocalComfyViewUrl('http://localhost:8188/view?filename=a.png')).toBe(true)
+    expect(isLocalComfyViewUrl('http://[::1]:8000/view?filename=a.png')).toBe(true)
+    expect(isLocalComfyViewUrl('https://127.0.0.1:8000/view?filename=a.png')).toBe(false)
+    expect(isLocalComfyViewUrl('http://192.168.1.5:8000/view?filename=a.png')).toBe(false)
+    expect(isLocalComfyViewUrl('http://127.0.0.1.example.com/view?filename=a.png')).toBe(false)
+    expect(isLocalComfyViewUrl('http://user@127.0.0.1:8000/view')).toBe(false)
+    expect(isLocalComfyViewUrl('http://127.0.0.1:8000/api/view')).toBe(false)
+    expect(isLocalComfyViewUrl('file:///C:/view')).toBe(false)
+    expect(isLocalComfyViewUrl('not a url')).toBe(false)
+  })
+})
+
+describe('JobQueue: a restart cuts a batch short', () => {
+  /** Images with the given gallery ids and seeds, as the window reports them. */
+  const imgs = (ids: string[], seeds: number[]) =>
+    ids.map((id, i) => ({ url: `http://127.0.0.1:8000/view?filename=${id}.png`, seed: seeds[i], width: 1344, height: 768, galleryId: id, localPath: galleryFile(id) }))
+  const partial = (ids: string[], seeds: number[], missing: number) =>
+    ok(0, { images: imgs(ids, seeds), warnings: ['note'], durationMs: 1000, incomplete: { missing, total: 4, errorCode: 'comfy-restarted' } })
+
+  it('waits for ComfyUI, generates only the missing images, and writes all four to one done folder', async () => {
+    run
+      .mockResolvedValueOnce(partial(['g0', 'g1'], [100, 101], 2))
+      .mockResolvedValueOnce(ok(0, { images: imgs(['g2', 'g3'], [102, 103]), warnings: ['note'], durationMs: 2000 }))
+    connected.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValue(true)
+    writeJob('a.json', job({ count: 4 }))
+    await queue.drain()
+
+    expect(run.mock.calls.map(c => c[0].attempt)).toEqual([1, 2])
+    expect(statuses.some(s => s.waitingForComfy)).toBe(true)
+    const dir = path.join(paths.done, 'fox-1')
+    const report = readJson(path.join(dir, 'result.json'))
+    expect(report).toMatchObject({ status: 'done', attempts: 2, seeds: [100, 101, 102, 103], galleryIds: ['g0', 'g1', 'g2', 'g3'], durationMs: 3000, warnings: ['note'] })
+    expect(report.missing).toBeUndefined()
+    expect(report.files).toEqual(['fox-1_1.png', 'fox-1_2.png', 'fox-1_3.png', 'fox-1_4.png'])
+    for (const f of report.files) expect(fs.existsSync(path.join(dir, f))).toBe(true)
+  })
+
+  it('keeps the images it has when the retry fails, and says what is missing', async () => {
+    run.mockResolvedValueOnce(partial(['g0'], [100], 3)).mockResolvedValueOnce({ ok: false, error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted' })
+    writeJob('a.json', job({ count: 4 }))
+    await queue.drain()
+    const report = readJson(path.join(paths.done, 'fox-1', 'result.json'))
+    expect(report).toMatchObject({ status: 'done', attempts: 2, missing: 3, files: ['fox-1_1.png'] })
+    expect(report.warnings).toEqual([
+      'note',
+      'The 3 missing image(s) could not be generated again: ComfyUI restarted during this job.',
+      '3 of 4 images are missing: ComfyUI restarted during the job.',
+    ])
+    expect(fs.existsSync(path.join(paths.failed, 'fox-1.json'))).toBe(false)
+  })
+
+  it('finishes with what it has when ComfyUI does not come back in time', async () => {
+    queue.dispose()
+    let clock = 0
+    queue = makeQueue({ now: () => clock, sleep: async ms => void (clock += ms), reconnectPollMs: 5000, reconnectTimeoutMs: 60_000 })
+    queue.setWatching(true)
+    run.mockResolvedValueOnce(partial(['g0', 'g1'], [100, 101], 2))
+    connected.mockResolvedValueOnce(true).mockResolvedValue(false)
+    writeJob('a.json', job({ count: 4 }), Date.now())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+    const report = readJson(path.join(paths.done, 'fox-1', 'result.json'))
+    expect(report).toMatchObject({ attempts: 1, missing: 2, files: ['fox-1_1.png', 'fox-1_2.png'] })
+    expect(report.warnings).toContain('The 2 missing image(s) were not generated: ComfyUI did not come back within 1 min.')
+  })
+
+  it('a partial batch is never treated as a failure: no third try', async () => {
+    run.mockResolvedValueOnce(partial(['g0'], [100], 3)).mockResolvedValueOnce(partial(['g1'], [101], 2))
+    writeJob('a.json', job({ count: 4 }))
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(readJson(path.join(paths.done, 'fox-1', 'result.json'))).toMatchObject({ attempts: 2, missing: 2, seeds: [100, 101] })
+  })
+
+  it('reads an image the window could not save from ComfyUI once it is back', async () => {
+    // Image 1 finished just before the restart, so the window could not download it for the gallery.
+    const unsaved = { url: 'http://127.0.0.1:8000/view?filename=ForgeUI_00001_.png&subfolder=&type=output', seed: 100, width: 1344, height: 768 }
+    const fetchImage = vi.fn(async () => PNG)
+    queue.dispose()
+    queue = makeQueue({ fetchImage })
+    queue.setWatching(true)
+    run
+      .mockResolvedValueOnce(ok(0, { images: [unsaved], warnings: [], durationMs: 1000, incomplete: { missing: 1, total: 2, errorCode: 'comfy-restarted' } }))
+      .mockResolvedValueOnce(ok(0, { images: imgs(['g1'], [101]), warnings: [], durationMs: 1000 }))
+    writeJob('a.json', job({ count: 2 }))
+    await queue.drain()
+
+    expect(fetchImage).toHaveBeenCalledTimes(1)
+    expect(fetchImage).toHaveBeenCalledWith(unsaved.url)
+    const dir = path.join(paths.done, 'fox-1')
+    const report = readJson(path.join(dir, 'result.json'))
+    expect(report).toMatchObject({ status: 'done', attempts: 2, files: ['fox-1_1.png', 'fox-1_2.png'], galleryIds: [null, 'g1'], warnings: [] })
+    expect(fs.readFileSync(path.join(dir, 'fox-1_1.png')).equals(PNG)).toBe(true)
+  })
+
+  it('reads back only local ComfyUI images, and only PNGs', async () => {
+    const fetchImage = vi.fn(async (url: string) => (url.includes('notpng') ? Buffer.from('<html>') : PNG))
+    queue.dispose()
+    queue = makeQueue({ fetchImage })
+    queue.setWatching(true)
+    const image = (url: string) => ({ url, seed: 1, width: 64, height: 64 })
+    run.mockResolvedValueOnce(
+      ok(0, {
+        images: [image('https://example.com/view?filename=a.png'), image('http://127.0.0.1:8000/upload/a.png'), image('http://127.0.0.1:8000/view?filename=notpng.png')],
+        warnings: [],
+      })
+    )
+    writeJob('a.json', job({ count: 3 }))
+    await queue.drain()
+
+    expect(fetchImage.mock.calls.map(c => c[0])).toEqual(['http://127.0.0.1:8000/view?filename=notpng.png'])
+    expect(fs.existsSync(path.join(paths.done, 'fox-1'))).toBe(true)
+    expect(fs.readdirSync(path.join(paths.done, 'fox-1')).filter(f => f.endsWith('.png'))).toEqual([])
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toContain('none could be written')
+  })
+
+  it('does not read back an image the gallery already has', async () => {
+    const fetchImage = vi.fn(async () => PNG)
+    queue.dispose()
+    queue = makeQueue({ fetchImage })
+    queue.setWatching(true)
+    run.mockResolvedValueOnce(ok(2))
+    writeJob('a.json', job({ count: 2 }))
+    await queue.drain()
+    expect(fetchImage).not.toHaveBeenCalled()
+  })
+
+  it('mergeAttempts adds the second attempt to the first', () => {
+    const first = partial(['g0', 'g1'], [100, 101], 2) as Extract<JobRunOutcome, { ok: true }>
+    const merged = mergeAttempts(first, ok(0, { images: imgs(['g2', 'g3'], [102, 103]), warnings: ['note', 'other'], durationMs: 5 }))
+    expect(merged.images.map(i => i.seed)).toEqual([100, 101, 102, 103])
+    expect(merged.warnings).toEqual(['note', 'other'])
+    expect(merged.incomplete).toBeUndefined()
+    expect(merged.durationMs).toBe(1005)
   })
 })
 

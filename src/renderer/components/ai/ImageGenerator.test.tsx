@@ -488,6 +488,39 @@ describe('ComfyUI restarts and out of memory', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Job fox-1 failed after its automatic retry. It is in jobs\\failed.')
   })
 
+  it('a batch cut short by a restart: shows the images that came back, says how many are missing, offers Retry', async () => {
+    api.comfyui.generateStudio.mockResolvedValue({
+      success: true,
+      images: [
+        { url: 'http://127.0.0.1:8000/view?filename=a.png', seed: 1, width: 64, height: 64 },
+        { url: 'http://127.0.0.1:8000/view?filename=b.png', seed: 2, width: 64, height: 64 },
+      ],
+      incomplete: { missing: 2, total: 4, errorCode: 'comfy-restarted' },
+    })
+    await renderPanel()
+    await act(async () => void (await useStudioSession.getState().generate({ prompt: 'x', batchSize: 4 } as never)))
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('ComfyUI restarted during this job')
+    expect(alert).toHaveTextContent('2 of 4 images are missing. Retry generates only those.')
+    expect(within(alert).getByRole('button', { name: 'Retry generation' })).toBeInTheDocument()
+    expect(useStudioSession.getState().runs[0].images).toHaveLength(2)
+  })
+
+  it('for a job batch cut short, says the job generates the missing images', async () => {
+    api.comfyui.generateStudio.mockResolvedValue({
+      success: true,
+      images: [{ url: 'http://127.0.0.1:8000/view?filename=a.png', seed: 1, width: 64, height: 64 }],
+      incomplete: { missing: 3, total: 4, errorCode: 'comfy-restarted' },
+    })
+    await renderPanel()
+    await act(async () => void (await useStudioSession.getState().generate({ prompt: 'x' } as never, { jobId: 'fox-1', jobAttempt: 1 })))
+    expect(screen.getByRole('alert')).toHaveTextContent('Job fox-1 generates the missing images once ComfyUI is back.')
+    expect(within(screen.getByRole('alert')).queryByRole('button', { name: 'Retry generation' })).not.toBeInTheDocument()
+
+    await act(async () => void (await useStudioSession.getState().generate({ prompt: 'x' } as never, { jobId: 'fox-1', jobAttempt: 2 })))
+    expect(screen.getByRole('alert')).toHaveTextContent('Job fox-1 finished with the images it has. Its result.json lists what is missing.')
+  })
+
   it('suggests Draft quality or a smaller size when the GPU runs out of memory, without Retry', async () => {
     api.comfyui.generateStudio.mockResolvedValue({ success: false, images: [], error: 'KSampler: torch.OutOfMemoryError', errorCode: 'out-of-memory' })
     await renderPanel()

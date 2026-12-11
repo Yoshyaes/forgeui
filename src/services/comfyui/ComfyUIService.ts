@@ -3922,23 +3922,24 @@ class ComfyUIService {
   /** promptId -> { nodeId: class_type } for the Studio workflows in flight, so progress can say what a node is. */
   private studioNodeTypes: Map<string, Record<string, string>> = new Map()
   /**
-   * Prompts of runs that a ComfyUI restart cut off, by the request's resumeKey. The next run
-   * with the same key collects them from /history (or waits for them) instead of generating
-   * them again. Kept for an hour.
+   * Prompts of runs that a ComfyUI restart cut off, by the request's resumeKey, and the batch
+   * positions that had already finished. The next run with the same key skips the finished
+   * ones and collects the cut-off ones from /history (or waits for them) instead of
+   * generating them again. Kept for an hour.
    */
-  private studioOrphans: Map<string, { savedAt: number; prompts: StudioOrphan[] }> = new Map()
+  private studioOrphans: Map<string, { savedAt: number; prompts: StudioOrphan[]; done: number[] }> = new Map()
   private readonly STUDIO_ORPHAN_TTL_MS = 60 * 60 * 1000
 
-  private keepStudioOrphans(key: string, prompts: StudioOrphan[]): void {
+  private keepStudioOrphans(key: string, prompts: StudioOrphan[], done: number[]): void {
     this.pruneStudioOrphans()
-    this.studioOrphans.set(key, { savedAt: Date.now(), prompts })
+    this.studioOrphans.set(key, { savedAt: Date.now(), prompts, done })
   }
 
-  private takeStudioOrphans(key: string): StudioOrphan[] {
+  private takeStudioOrphans(key: string): { prompts: StudioOrphan[]; done: number[] } {
     this.pruneStudioOrphans()
     const entry = this.studioOrphans.get(key)
     this.studioOrphans.delete(key)
-    return entry?.prompts ?? []
+    return { prompts: entry?.prompts ?? [], done: entry?.done ?? [] }
   }
 
   private pruneStudioOrphans(): void {
@@ -4304,12 +4305,15 @@ class ComfyUIService {
       // through a batch does not lose the images that already finished.
       const firstSeed = resolveStudioSeed(request.seed)
       const resumeKey = typeof request.resumeKey === 'string' && request.resumeKey.trim() ? request.resumeKey : undefined
-      // Prompts an earlier try of this run left behind when ComfyUI went away.
-      const orphans = resumeKey ? this.takeStudioOrphans(resumeKey) : []
+      // What an earlier try of this run left: prompts ComfyUI going away cut off, and the
+      // batch positions that had finished (the caller already has those images).
+      const resume = resumeKey ? this.takeStudioOrphans(resumeKey) : { prompts: [], done: [] }
+      const orphans = resume.prompts
       const jobs: StudioJob[] = []
       let queueError: string | undefined
       let resumed = 0
       for (let i = 0; i < plan.batchSize; i++) {
+        if (resume.done.includes(i)) continue
         const orphan = orphans.find((o) => o.index === i)
         // A prompt that has to run again keeps its original seed.
         const seed = orphan?.seed ?? firstSeed + i
@@ -4351,6 +4355,7 @@ class ComfyUIService {
       const errors: string[] = queueError ? [queueError] : []
       let lostToRestart = false
       const cutOff: StudioOrphan[] = []
+      const finished: number[] = []
       for (const job of jobs) {
         // A restart loses every prompt still queued, so there is nothing left to wait for.
         const outcome = job.images
@@ -4371,6 +4376,7 @@ class ComfyUIService {
           errors.push(outcome.error)
           continue
         }
+        finished.push(job.index)
         for (const image of outcome.images) {
           images.push({
             url: `${this.baseUrl}/view?filename=${encodeURIComponent(image.filename)}&subfolder=${encodeURIComponent(image.subfolder || '')}&type=${image.type || 'output'}`,
@@ -4381,14 +4387,21 @@ class ComfyUIService {
         }
       }
 
-      // Remember what the restart cut off, so a retry of this run can collect it.
-      if (resumeKey && cutOff.length > 0) this.keepStudioOrphans(resumeKey, cutOff)
+      // Remember what the restart cut off, and what had finished, so a retry of this run
+      // generates only what is missing.
+      if (resumeKey && cutOff.length > 0) this.keepStudioOrphans(resumeKey, cutOff, [...resume.done, ...finished])
 
       if (images.length === 0) return fail(errors[0] ?? 'ComfyUI produced no image.', described)
-      if (errors.length > 0) {
-        warnings.push(`${errors.length} of ${plan.batchSize} images failed: ${errors[0]}`)
+      // Images lost to a restart are reported in `incomplete` (they can be retried), not as failures.
+      const failures = errors.filter((e) => e !== COMFY_RESTARTED_MESSAGE)
+      if (failures.length > 0) {
+        warnings.push(`${failures.length} of ${plan.batchSize} images failed: ${failures[0]}`)
       }
-      return { success: true, images, ...described, warnings: warnings.length ? warnings : undefined }
+      const incomplete = cutOff.length > 0 ? { missing: cutOff.length, total: plan.batchSize, errorCode: 'comfy-restarted' as const } : undefined
+      if (incomplete) {
+        console.log(`[ComfyUI] ComfyUI restarted mid-batch: ${incomplete.missing} of ${incomplete.total} image(s) are missing; a retry generates only those.`)
+      }
+      return { success: true, images, ...described, warnings: warnings.length ? warnings : undefined, ...(incomplete ? { incomplete } : {}) }
     } catch (error) {
       console.error('[ComfyUI] generateStudio failed:', error)
       return fail(error instanceof Error ? error.message : String(error))

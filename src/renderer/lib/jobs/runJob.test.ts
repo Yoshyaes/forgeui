@@ -76,6 +76,16 @@ describe('runJobInPanel', () => {
     expect(useStudioSession.getState().failedJob).toEqual({ id: job().id, attempt: 2 })
   })
 
+  it('a batch cut short by a restart: returns the images it has and tells the job folder how many are missing', async () => {
+    api.comfyui.generateStudio.mockResolvedValue({ ...studioResult(1), incomplete: { missing: 1, total: 2, errorCode: 'comfy-restarted' } })
+    const outcome = await runJobInPanel({ job: job() })
+    expect(outcome).toMatchObject({ ok: true, incomplete: { missing: 1, total: 2, errorCode: 'comfy-restarted' } })
+    if (!outcome.ok) throw new Error('expected success')
+    expect(outcome.images).toHaveLength(1)
+    expect(api.comfyui.generateStudio.mock.calls[0][0].resumeKey).toBe('job:fox-1')
+    expect(useStudioSession.getState().failedJob).toEqual({ id: 'fox-1', attempt: 1, partial: true })
+  })
+
   it('reports a cancel from the panel', async () => {
     let finish!: (value: unknown) => void
     api.comfyui.generateStudio.mockImplementation(() => new Promise(resolve => (finish = resolve)))
