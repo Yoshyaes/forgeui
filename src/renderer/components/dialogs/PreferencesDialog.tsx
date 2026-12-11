@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import * as Tabs from '@radix-ui/react-tabs'
 import { X, Settings, Grid3X3, Palette, Key } from 'lucide-react'
 import { useGridStore, useAutoSaveStore, useProjectStore } from '../../stores'
+import { useJobStore } from '../../stores/jobStore'
 
 interface PreferencesDialogProps {
   open: boolean
@@ -151,8 +152,40 @@ const GeneralSettings: FC = () => {
             <option value={300000}>5 minutes</option>
           </select>
         </div>
+
+        <JobFolderSetting />
       </div>
     </>
+  )
+}
+
+const JobFolderSetting: FC = () => {
+  const watchEnabled = useJobStore(s => s.watchEnabled)
+  const setWatchEnabled = useJobStore(s => s.setWatchEnabled)
+  const folder = useJobStore(s => s.status?.folder)
+
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div>
+        <label id="pref-watch-jobs" className="text-sm text-neutral-300">
+          Watch job folder
+        </label>
+        <p id="pref-watch-jobs-hint" className="text-xs text-neutral-500">
+          Generate the JSON jobs dropped into {folder ? `${folder}\\inbox` : 'Documents\\ForgeUI\\jobs\\inbox'}. See README.md there.
+        </p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={watchEnabled}
+        aria-labelledby="pref-watch-jobs"
+        aria-describedby="pref-watch-jobs-hint"
+        onClick={() => setWatchEnabled(!watchEnabled)}
+        className={`flex-shrink-0 w-10 h-5 rounded-full transition-colors ${watchEnabled ? 'bg-blue-600' : 'bg-neutral-600'}`}
+      >
+        <div className={`w-4 h-4 bg-white rounded-full transition-transform ${watchEnabled ? 'translate-x-5' : 'translate-x-0.5'}`} />
+      </button>
+    </div>
   )
 }
 

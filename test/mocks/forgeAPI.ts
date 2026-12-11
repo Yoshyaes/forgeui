@@ -26,6 +26,7 @@ export function createForgeAPIMock() {
       listCollections: vi.fn().mockResolvedValue([]),
       deleteCollection: vi.fn().mockResolvedValue(true),
       cacheImage: vi.fn().mockResolvedValue({ localPath: undefined, thumbnailPath: undefined }),
+      getImageData: vi.fn().mockResolvedValue({ error: 'File not found' }),
       getStats: vi.fn().mockResolvedValue(null),
     },
     project: {
@@ -45,6 +46,38 @@ export function createForgeAPIMock() {
     template: {
       list: vi.fn().mockResolvedValue([]),
       createFromProject: vi.fn().mockResolvedValue(null),
+    },
+    comfyui: {
+      getHealth: vi.fn().mockResolvedValue({ connected: false, checkedAt: 0, since: 0 }),
+      checkHealth: vi.fn().mockResolvedValue({ connected: false, checkedAt: 1, since: 1 }),
+      onHealth: vi.fn().mockReturnValue(() => {}),
+      generateStudio: vi.fn().mockResolvedValue({ success: true, images: [], warnings: [] }),
+      cancelStudio: vi.fn().mockResolvedValue({ success: true, cancelled: 0 }),
+      getStudioCapabilities: vi.fn().mockResolvedValue({
+        connected: true,
+        families: {
+          flux: { available: true, checkpoint: 'flux1-dev-fp8.safetensors' },
+          sdxl: { available: true, checkpoint: 'Juggernaut_X_RunDiffusion.safetensors' },
+          illustrious: { available: true, checkpoint: 'illustriousXL_v01.safetensors' },
+          'sdxl-lightning': { available: true, checkpoint: 'sdxl_lightning_8step.safetensors' },
+        },
+        loras: [],
+        upscaleModels: ['4x-UltraSharp.pth'],
+        pag: true,
+        ollama: false,
+      }),
+      onProgress: vi.fn(() => () => {}),
+    },
+    jobs: {
+      setWatching: vi.fn(async (on: boolean) => ({ watching: on, queued: 0, running: null, waitingForComfy: false, folder: 'C:\\Docs\\ForgeUI\\jobs' })),
+      getStatus: vi.fn().mockResolvedValue(null),
+      openFolder: vi.fn().mockResolvedValue({ ok: true }),
+      onStatus: vi.fn(() => () => {}),
+      onRun: vi.fn(() => () => {}),
+      reportResult: vi.fn(),
+    },
+    assets: {
+      saveFiles: vi.fn().mockResolvedValue({ success: true, directory: '/tmp/forge-assets', written: [] }),
     },
   }
 }

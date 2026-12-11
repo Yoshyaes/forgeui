@@ -1,5 +1,6 @@
 import { FC, useState, useEffect, useCallback } from 'react'
 import { X, Zap, Sparkles, Loader2, AlertCircle, Maximize2, Upload } from 'lucide-react'
+import { usePreviewSource } from './generate/PreviewImage'
 
 type UpscaleMode = 'fast' | 'enhanced'
 type UpscaleScale = 2 | 4
@@ -31,6 +32,8 @@ interface UpscaleDialogProps {
   isOpen: boolean
   onClose: () => void
   imageUrl?: string
+  /** The gallery's cached copy of imageUrl, preferred for the preview. */
+  imageLocalPath?: string
   imageFilename?: string | null
   prompt?: string
   onUpscaleComplete: (result: UpscaleResult) => void
@@ -40,6 +43,7 @@ export const UpscaleDialog: FC<UpscaleDialogProps> = ({
   isOpen,
   onClose,
   imageUrl: imageUrlProp,
+  imageLocalPath,
   imageFilename,
   prompt,
   onUpscaleComplete,
@@ -57,6 +61,9 @@ export const UpscaleDialog: FC<UpscaleDialogProps> = ({
 
   // Resolve the effective image URL (prop or uploaded)
   const imageUrl = imageUrlProp || uploadedImageUrl || ''
+  // The renderer cannot load ComfyUI URLs itself (403); this resolves a loadable source.
+  const preview = usePreviewSource(imageUrl, imageUrlProp ? imageLocalPath : undefined)
+  const previewSrc = preview.src
 
   // Load available upscale models
   useEffect(() => {
@@ -83,13 +90,13 @@ export const UpscaleDialog: FC<UpscaleDialogProps> = ({
 
   // Get image dimensions
   useEffect(() => {
-    if (!isOpen || !imageUrl) return
+    if (!isOpen || !previewSrc) return
     const img = new Image()
     img.onload = () => {
       setImageDimensions({ width: img.naturalWidth, height: img.naturalHeight })
     }
-    img.src = imageUrl
-  }, [isOpen, imageUrl])
+    img.src = previewSrc
+  }, [isOpen, previewSrc])
 
   // Reset state when dialog opens
   useEffect(() => {
@@ -259,7 +266,8 @@ export const UpscaleDialog: FC<UpscaleDialogProps> = ({
             <div className="flex gap-3">
               <div className="w-20 h-20 rounded overflow-hidden bg-neutral-800 flex-shrink-0">
                 <img
-                  src={imageUrl}
+                  src={previewSrc ?? undefined}
+                  onError={preview.onError}
                   alt="Source"
                   className="w-full h-full object-cover"
                 />

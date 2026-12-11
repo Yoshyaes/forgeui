@@ -137,3 +137,31 @@ export type {
   LayoutGenerateOptions,
   ScribbleGenerateOptions,
 } from './LayoutWorkflow'
+
+// === STUDIO ENGINE (src/shared/studio.ts contract) ===
+export {
+  buildStudioWorkflow,
+  computeStudioOutputSize,
+  computeStudioSampleSize,
+  STUDIO_SAVE_NODE_ID,
+} from './StudioWorkflow'
+export type { StudioWorkflowSpec, StudioWorkflowBuild, StudioHiresMethod } from './StudioWorkflow'
+export {
+  resolveStudioPlan,
+  resolveStudioPrompts,
+  buildStudioCapabilities,
+  parseObjectInfo,
+  classifyCheckpoint,
+  planToWorkflowSpec,
+  planToSettings,
+  STUDIO_TIERS,
+  STUDIO_PIXEL_BUDGET,
+} from './StudioEngine'
+export type {
+  StudioPlan,
+  StudioPlanFailure,
+  StudioPlanHints,
+  StudioTierSettings,
+  StudioCapabilitiesDetail,
+  StudioInstallSnapshot,
+} from './StudioEngine'

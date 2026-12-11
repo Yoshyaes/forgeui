@@ -2,6 +2,7 @@ import { FC, useEffect, useRef, useState, useCallback } from "react"
 import { Canvas as FabricCanvas, FabricObject, Rect, Ellipse, Line, IText, FabricImage } from "fabric"
 import { v4 as uuidv4 } from "uuid"
 import { useCanvasStore, useToolStore, useHistoryStore, useGridStore, snapToGrid, CanvasObject } from "../../stores"
+import { canvasShortcutScopeProps } from "../../lib/shortcutScope"
 
 declare module "fabric" {
   interface FabricObject {
@@ -16,7 +17,7 @@ export const DesignCanvas: FC = () => {
   const [isReady, setIsReady] = useState(false)
 
   const { activeTool, setActiveTool } = useToolStore()
-  const { selectedIds, objects, zoom, panX, panY, addObject, updateObject, deleteObject, setSelection, clearSelection, setZoom, setPan, setCanvasInstance } = useCanvasStore()
+  const { selectedIds, objects, zoom, panX, panY, addObject, updateObject, setSelection, clearSelection, setZoom, setPan, setCanvasInstance } = useCanvasStore()
   const { pushEntry } = useHistoryStore()
   const { showGrid, snapToGrid: snapEnabled, gridSize, gridColor } = useGridStore()
 
@@ -411,38 +412,8 @@ export const DesignCanvas: FC = () => {
     return () => unsubscribe()
   }, [isReady])
 
-  // Delete selected objects
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
-      if (e.key === "Delete" || e.key === "Backspace") {
-        const canvas = fabricRef.current
-        if (!canvas) return
-
-        const objectsToDelete: CanvasObject[] = []
-        canvas.getActiveObjects().forEach((obj) => {
-          if (obj.customId) {
-            const storeObj = objects.get(obj.customId)
-            if (storeObj) {
-              objectsToDelete.push(storeObj)
-            }
-            deleteObject(obj.customId)
-          }
-          canvas.remove(obj)
-        })
-
-        // Record deletion in history
-        if (objectsToDelete.length > 0) {
-          pushEntry({ type: 'delete', objects: objectsToDelete })
-        }
-
-        canvas.discardActiveObject()
-        canvas.renderAll()
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown)
-    return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [objects, deleteObject, pushEntry])
+  // Delete/Backspace is handled once, app-wide, in hooks/useKeyboardShortcuts (one undo step per delete).
+  // Removing the store objects removes their Fabric objects through the sync above.
 
   // Generate grid pattern CSS
   const gridPatternStyle = showGrid ? {
@@ -455,7 +426,7 @@ export const DesignCanvas: FC = () => {
   } : {}
 
   return (
-    <div ref={containerRef} className="absolute inset-0 overflow-hidden">
+    <div ref={containerRef} {...canvasShortcutScopeProps} aria-label="Canvas" className="absolute inset-0 overflow-hidden outline-none">
       {/* Grid overlay */}
       {showGrid && (
         <div

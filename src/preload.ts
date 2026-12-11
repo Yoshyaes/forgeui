@@ -18,6 +18,14 @@ contextBridge.exposeInMainWorld('forgeAPI', {
   // ComfyUI Image Generation
   comfyui: {
     checkConnection: () => ipcRenderer.invoke('comfyui:check-connection'),
+    // Health monitor (main process): pushed on change, read or forced on demand.
+    getHealth: () => ipcRenderer.invoke('comfyui:get-health'),
+    checkHealth: () => ipcRenderer.invoke('comfyui:check-health'),
+    onHealth: (callback: (health: object) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, health: object) => callback(health);
+      ipcRenderer.on('comfyui:health', handler);
+      return () => ipcRenderer.removeListener('comfyui:health', handler);
+    },
     listModels: () => ipcRenderer.invoke('comfyui:list-models'),
     generateImage: (prompt: string, negativePrompt?: string, options?: object) => ipcRenderer.invoke('comfyui:generate-image', prompt, negativePrompt, options),
     getCheckpoints: () => ipcRenderer.invoke('comfyui:get-checkpoints'),
@@ -137,6 +145,10 @@ contextBridge.exposeInMainWorld('forgeAPI', {
     getQualityModesV2: () => ipcRenderer.invoke('comfyui:get-quality-modes-v2'),
     getDebugInfo: () => ipcRenderer.invoke('comfyui:get-debug-info'),
     getLastFluxError: () => ipcRenderer.invoke('comfyui:get-last-flux-error'),
+    // Studio engine (src/shared/studio.ts)
+    generateStudio: (request: object) => ipcRenderer.invoke('comfyui:generate-studio', request),
+    getStudioCapabilities: () => ipcRenderer.invoke('comfyui:get-studio-capabilities'),
+    cancelStudio: () => ipcRenderer.invoke('comfyui:cancel-studio'),
     clearQueue: () => ipcRenderer.invoke('comfyui:clear-queue'),
     fetchImageAsDataUrl: (imageUrl: string) => ipcRenderer.invoke('comfyui:fetch-image-as-data-url', imageUrl),
 
@@ -283,6 +295,24 @@ contextBridge.exposeInMainWorld('forgeAPI', {
     getImageData: (imagePath: string) => ipcRenderer.invoke('gallery:get-image-data', imagePath),
   },
 
+  // Job folder (Documents\ForgeUI\jobs). See src/shared/jobs.ts.
+  jobs: {
+    setWatching: (on: boolean) => ipcRenderer.invoke('jobs:set-watching', on),
+    getStatus: () => ipcRenderer.invoke('jobs:get-status'),
+    openFolder: () => ipcRenderer.invoke('jobs:open-folder'),
+    onStatus: (callback: (status: object) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: object) => callback(status);
+      ipcRenderer.on('jobs:status', handler);
+      return () => ipcRenderer.removeListener('jobs:status', handler);
+    },
+    onRun: (callback: (payload: object) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: object) => callback(payload);
+      ipcRenderer.on('jobs:run', handler);
+      return () => ipcRenderer.removeListener('jobs:run', handler);
+    },
+    reportResult: (requestId: string, outcome: object) => ipcRenderer.send('jobs:result', requestId, outcome),
+  },
+
   // Video Generation
   video: {
     checkModels: () => ipcRenderer.invoke('video:check-models'),
@@ -314,6 +344,12 @@ contextBridge.exposeInMainWorld('forgeAPI', {
       ipcRenderer.on('director:progress', handler);
       return () => ipcRenderer.removeListener('director:progress', handler);
     },
+  },
+
+  // Save generated files into a user-chosen folder
+  assets: {
+    saveFiles: (payload: { files: Array<{ name: string; dataUrl?: string; text?: string }>; suggestedFolderName?: string }) =>
+      ipcRenderer.invoke('assets:save-files', payload),
   },
 
   // File system utilities

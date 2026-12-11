@@ -1,0 +1,474 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ensureJobFolders, isComfyRestartError, jobPaths, JobQueue, sniffImageType, type JobPaths } from './JobQueue'
+import { JOB_README_MARKER } from './jobReadme'
+import type { JobFolderStatus, JobRunOutcome, JobRunPayload } from '../../shared/jobs'
+
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64'
+)
+
+let tmp: string
+let paths: JobPaths
+let images: string
+let outside: string
+let run: ReturnType<typeof vi.fn<(p: Omit<JobRunPayload, 'requestId'>) => Promise<JobRunOutcome>>>
+let connected: ReturnType<typeof vi.fn<() => Promise<boolean>>>
+let statuses: JobFolderStatus[]
+let queue: JobQueue
+
+const quietLog = { log: vi.fn(), warn: vi.fn(), error: vi.fn() }
+
+function makeQueue(extra: Partial<ConstructorParameters<typeof JobQueue>[0]> = {}) {
+  return new JobQueue({
+    paths,
+    initImageRoots: [images, paths.root],
+    galleryRoots: [images],
+    run,
+    isComfyConnected: connected,
+    onStatus: s => statuses.push(s),
+    settleMs: 0,
+    reconnectPollMs: 1,
+    sleep: () => Promise.resolve(),
+    log: quietLog,
+    ...extra,
+  })
+}
+
+/** A cached gallery file, as gallery:cache-image would leave it. */
+function galleryFile(id: string): string {
+  const file = path.join(images, `${id}.png`)
+  fs.writeFileSync(file, PNG)
+  return file
+}
+
+function ok(n = 1, extra: Partial<Extract<JobRunOutcome, { ok: true }>> = {}): JobRunOutcome {
+  return {
+    ok: true,
+    images: Array.from({ length: n }, (_, i) => ({
+      url: `http://127.0.0.1:8000/view?filename=x_${i}.png`,
+      seed: 100 + i,
+      width: 1344,
+      height: 768,
+      galleryId: `g${i}`,
+      localPath: galleryFile(`g${i}`),
+    })),
+    prompt: 'a red fox, final',
+    model: 'flux',
+    checkpoint: 'flux1-dev-fp8.safetensors',
+    warnings: [],
+    durationMs: 1234,
+    ...extra,
+  }
+}
+
+function writeJob(name: string, body: unknown, mtime?: number) {
+  const file = path.join(paths.inbox, name)
+  fs.writeFileSync(file, typeof body === 'string' ? body : JSON.stringify(body))
+  if (mtime) fs.utimesSync(file, mtime / 1000, mtime / 1000)
+  return file
+}
+
+const job = (over: Record<string, unknown> = {}) => ({ id: 'fox-1', prompt: 'a red fox', aspectRatio: '16:9', count: 1, quality: 'draft', ...over })
+const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'))
+const inbox = () => fs.readdirSync(paths.inbox)
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-jobs-'))
+  paths = jobPaths(path.join(tmp, 'Documents'))
+  images = path.join(tmp, 'userData', 'images')
+  outside = path.join(tmp, 'elsewhere')
+  fs.mkdirSync(images, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  ensureJobFolders(paths)
+  run = vi.fn(async () => ok())
+  connected = vi.fn(async () => true)
+  statuses = []
+  queue = makeQueue()
+  queue.setWatching(true)
+})
+
+afterEach(() => {
+  queue.dispose()
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+describe('job folders', () => {
+  it('creates inbox, done, failed and a README with an example job', () => {
+    expect(paths.root).toBe(path.join(tmp, 'Documents', 'ForgeUI', 'jobs'))
+    for (const dir of [paths.inbox, paths.done, paths.failed]) expect(fs.statSync(dir).isDirectory()).toBe(true)
+    const readme = fs.readFileSync(path.join(paths.root, 'README.md'), 'utf8')
+    expect(readme.startsWith(JOB_README_MARKER)).toBe(true)
+    expect(readme).toContain('"id": "castle-dawn-01"')
+    expect(readme).toContain('`character-sprite`')
+    expect(readme).toContain('`pixel-16bit`')
+  })
+
+  it('leaves a README alone once the marker line is removed', () => {
+    const readmePath = path.join(paths.root, 'README.md')
+    fs.writeFileSync(readmePath, '# my notes')
+    ensureJobFolders(paths)
+    expect(fs.readFileSync(readmePath, 'utf8')).toBe('# my notes')
+  })
+})
+
+describe('JobQueue: picking up jobs', () => {
+  it('runs a job and writes done\\<id> with the images, result.json and the job file', async () => {
+    run.mockImplementation(async () => ok(2))
+    writeJob('fox.json', job({ count: 2, outName: 'fox_out', seed: 100 }))
+    await queue.drain()
+
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toEqual({ job: { ...job({ count: 2, outName: 'fox_out', seed: 100 }), model: 'auto' }, attempt: 1 })
+
+    const dir = path.join(paths.done, 'fox-1')
+    expect(fs.readdirSync(dir).sort()).toEqual(['fox.json', 'fox_out_1.png', 'fox_out_2.png', 'result.json'])
+    expect(fs.readFileSync(path.join(dir, 'fox_out_1.png')).equals(PNG)).toBe(true)
+    const result = readJson(path.join(dir, 'result.json'))
+    expect(result).toMatchObject({
+      id: 'fox-1',
+      status: 'done',
+      prompt: 'a red fox, final',
+      seed: 100,
+      seeds: [100, 101],
+      model: 'flux',
+      checkpoint: 'flux1-dev-fp8.safetensors',
+      size: { width: 1344, height: 768 },
+      durationMs: 1234,
+      attempts: 1,
+      galleryIds: ['g0', 'g1'],
+      files: ['fox_out_1.png', 'fox_out_2.png'],
+    })
+    expect(inbox()).toEqual([])
+    expect(statuses.at(-1)).toMatchObject({ watching: true, queued: 0, running: null, last: { id: 'fox-1', ok: true } })
+  })
+
+  it('names the files after the id when there is no outName', async () => {
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(fs.readdirSync(path.join(paths.done, 'fox-1'))).toContain('fox-1_1.png')
+  })
+
+  it('ignores files that are not .json, and folders', async () => {
+    fs.writeFileSync(path.join(paths.inbox, 'notes.txt'), 'hello')
+    fs.writeFileSync(path.join(paths.inbox, 'job.json.tmp'), JSON.stringify(job()))
+    fs.writeFileSync(path.join(paths.inbox, 'evil.js'), 'require("child_process").exec("calc")')
+    fs.mkdirSync(path.join(paths.inbox, 'folder.json'))
+    await queue.drain()
+    expect(run).not.toHaveBeenCalled()
+    expect(inbox().sort()).toEqual(['evil.js', 'folder.json', 'job.json.tmp', 'notes.txt'])
+    expect(fs.readdirSync(paths.failed)).toEqual([])
+  })
+
+  it('does nothing while watching is off, and picks the job up when it is turned on', async () => {
+    queue.setWatching(false)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).not.toHaveBeenCalled()
+    queue.setWatching(true)
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs one job at a time, oldest first', async () => {
+    let active = 0
+    let maxActive = 0
+    const order: string[] = []
+    run.mockImplementation(async ({ job }) => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      order.push(job.id)
+      await new Promise(r => setTimeout(r, 5))
+      active--
+      return ok()
+    })
+    const now = Date.now()
+    writeJob('b.json', job({ id: 'second' }), now - 1000)
+    writeJob('a.json', job({ id: 'first' }), now - 5000)
+    writeJob('c.json', job({ id: 'third' }), now - 500)
+    await queue.drain()
+    expect(order).toEqual(['first', 'second', 'third'])
+    expect(maxActive).toBe(1)
+  })
+
+  it('counts queued jobs without the one that is running', async () => {
+    let release!: () => void
+    run.mockImplementationOnce(() => new Promise(resolve => (release = () => resolve(ok()))))
+    const now = Date.now()
+    writeJob('a.json', job({ id: 'a' }), now - 3000)
+    writeJob('b.json', job({ id: 'b' }), now - 2000)
+    writeJob('c.json', job({ id: 'c' }), now - 1000)
+    const drained = queue.drain()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    expect(queue.getStatus()).toMatchObject({ queued: 2, running: { id: 'a', attempt: 1 } })
+    release()
+    await drained
+    expect(queue.getStatus()).toMatchObject({ queued: 0, running: null })
+  })
+
+  it('waits for a file that is still being written', async () => {
+    queue.dispose()
+    queue = makeQueue({ settleMs: 60_000 })
+    queue.setWatching(true)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).not.toHaveBeenCalled()
+    expect(queue.getStatus().queued).toBe(1)
+  })
+})
+
+describe('JobQueue: rejecting jobs', () => {
+  it('moves a job that is not JSON to failed\\ with the error and the original text', async () => {
+    writeJob('broken job.json', 'module.exports = { id: "x" }')
+    await queue.drain()
+    const failed = readJson(path.join(paths.failed, 'broken_job.json'))
+    expect(failed.error).toMatch(/^Not valid JSON/)
+    expect(failed.source).toBe('module.exports = { id: "x" }')
+    expect(run).not.toHaveBeenCalled()
+    expect(inbox()).toEqual([])
+  })
+
+  it('keeps the job as written and adds the validation errors', async () => {
+    writeJob('a.json', job({ steps: 40, count: 9 }))
+    await queue.drain()
+    const failed = readJson(path.join(paths.failed, 'fox-1.json'))
+    expect(failed).toMatchObject({ id: 'fox-1', steps: 40, count: 9 })
+    expect(failed.error).toMatch(/Unknown key: "steps"/)
+    expect(failed.error).toMatch(/count:/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('rejects a __proto__ key without polluting objects', async () => {
+    writeJob('a.json', '{"id":"p","prompt":"x","aspectRatio":"1:1","count":1,"quality":"draft","__proto__":{"polluted":true}}')
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'p.json')).error).toMatch(/Unknown key: "__proto__"/)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+  })
+
+  it('rejects a file over the size limit without reading it', async () => {
+    writeJob('big.json', JSON.stringify({ ...job(), prompt: 'x'.repeat(300 * 1024) }))
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'big.json')).error).toMatch(/limit/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('refuses to reuse the id of a job that already ran', async () => {
+    fs.mkdirSync(path.join(paths.done, 'fox-1'))
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/already ran/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('does not overwrite an earlier failure with the same id', async () => {
+    writeJob('a.json', job({ count: 0 }))
+    await queue.drain()
+    writeJob('b.json', job({ count: 0 }))
+    await queue.drain()
+    expect(fs.readdirSync(paths.failed)).toHaveLength(2)
+  })
+})
+
+describe('JobQueue: init images go through the allowed-folder guard', () => {
+  it('reads an image inside the jobs folder, relative to it', async () => {
+    fs.mkdirSync(path.join(paths.root, 'inputs'))
+    fs.writeFileSync(path.join(paths.root, 'inputs', 'castle.png'), PNG)
+    writeJob('a.json', job({ initImagePath: 'inputs/castle.png', denoise: 0.4 }))
+    await queue.drain()
+    expect(run.mock.calls[0][0].initImageDataUrl).toBe(`data:image/png;base64,${PNG.toString('base64')}`)
+    expect(run.mock.calls[0][0].job).toMatchObject({ initImagePath: 'inputs/castle.png', denoise: 0.4 })
+  })
+
+  it("reads an image from ForgeUI's images folder by absolute path", async () => {
+    writeJob('a.json', job({ initImagePath: galleryFile('source') }))
+    await queue.drain()
+    expect(run.mock.calls[0][0].initImageDataUrl).toMatch(/^data:image\/png;base64,/)
+  })
+
+  it.each([
+    ['a file outside both folders', () => path.join(outside, 'secret.png')],
+    ['a relative path that climbs out', () => '../../elsewhere/secret.png'],
+    ['an absolute path with ..', () => path.join(paths.root, '..', '..', '..', 'elsewhere', 'secret.png')],
+    ['a sibling folder with a shared prefix', () => `${paths.root}-evil${path.sep}secret.png`],
+  ])('fails the job for %s without reading it', async (_label, requested) => {
+    fs.writeFileSync(path.join(outside, 'secret.png'), PNG)
+    fs.mkdirSync(`${paths.root}-evil`, { recursive: true })
+    fs.writeFileSync(`${paths.root}-evil${path.sep}secret.png`, PNG)
+    const readSpy = vi.spyOn(fs, 'readFileSync')
+    writeJob('a.json', job({ initImagePath: requested() }))
+    await queue.drain()
+    const reads = readSpy.mock.calls.map(c => String(c[0]))
+    readSpy.mockRestore()
+    expect(reads.some(r => r.includes('secret.png'))).toBe(false)
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/initImagePath must be inside/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('fails the job when the image escapes through a junction', async () => {
+    fs.writeFileSync(path.join(outside, 'secret.png'), PNG)
+    fs.symlinkSync(outside, path.join(paths.root, 'link'), 'junction')
+    writeJob('a.json', job({ initImagePath: 'link/secret.png' }))
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/initImagePath must be inside/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('fails the job when the file is missing or not an image', async () => {
+    fs.writeFileSync(path.join(paths.root, 'fake.png'), 'not an image')
+    writeJob('a.json', job({ id: 'missing', initImagePath: 'nope.png' }))
+    writeJob('b.json', job({ id: 'fake', initImagePath: 'fake.png' }))
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'missing.json')).error).toMatch(/does not exist/)
+    expect(readJson(path.join(paths.failed, 'fake.json')).error).toMatch(/not a PNG, JPEG or WebP/)
+    expect(run).not.toHaveBeenCalled()
+  })
+})
+
+describe('JobQueue: output files', () => {
+  it('writes a processed image the gallery could not cache from its PNG data URL', async () => {
+    run.mockResolvedValue({ ...(ok() as Extract<JobRunOutcome, { ok: true }>), images: [{ url: `data:image/png;base64,${PNG.toString('base64')}`, width: 1, height: 1 }] })
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(fs.readFileSync(path.join(paths.done, 'fox-1', 'fox-1_1.png')).equals(PNG)).toBe(true)
+  })
+
+  it('never copies a file from outside the gallery folder', async () => {
+    const secret = path.join(outside, 'secret.png')
+    fs.writeFileSync(secret, PNG)
+    run.mockResolvedValue({ ...(ok() as Extract<JobRunOutcome, { ok: true }>), images: [{ url: 'http://x/y.png', width: 1, height: 1, localPath: secret }] })
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(fs.readdirSync(path.join(paths.done, 'fox-1'))).toEqual(['result.json'])
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/none could be written/)
+  })
+})
+
+describe('JobQueue: ComfyUI restarts', () => {
+  const restarted = { ok: false as const, error: 'The workflow disappeared from the ComfyUI queue without producing a result (was the queue cleared or ComfyUI restarted?).' }
+
+  it('retries once after ComfyUI comes back, and says so in result.json', async () => {
+    run.mockResolvedValueOnce(restarted)
+    connected.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run.mock.calls.map(c => c[0].attempt)).toEqual([1, 2])
+    expect(readJson(path.join(paths.done, 'fox-1', 'result.json')).attempts).toBe(2)
+    expect(statuses.some(s => s.waitingForComfy)).toBe(true)
+  })
+
+  it('fails after the single retry', async () => {
+    run.mockResolvedValue(restarted)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(2)
+    const failed = readJson(path.join(paths.failed, 'fox-1.json'))
+    expect(failed).toMatchObject({ attempts: 2, error: restarted.error })
+  })
+
+  it('also retries when the error is unclear but ComfyUI is gone', async () => {
+    run.mockResolvedValueOnce({ ok: false, error: 'Something odd happened.' })
+    connected.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValue(true)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(fs.existsSync(path.join(paths.done, 'fox-1'))).toBe(true)
+  })
+
+  it('does not retry a job that failed for its own reasons', async () => {
+    run.mockResolvedValue({ ok: false, error: 'KSampler: CUDA error: out of memory' })
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(readJson(path.join(paths.failed, 'fox-1.json'))).toMatchObject({ attempts: 1, error: 'KSampler: CUDA error: out of memory' })
+  })
+
+  it('gives up when ComfyUI does not come back in time', async () => {
+    queue.dispose()
+    let clock = 0
+    queue = makeQueue({ now: () => clock, sleep: async ms => void (clock += ms), reconnectPollMs: 5000, reconnectTimeoutMs: 60_000 })
+    queue.setWatching(true)
+    run.mockResolvedValue(restarted)
+    connected.mockResolvedValueOnce(true).mockResolvedValue(false)
+    writeJob('a.json', job(), Date.now())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/did not come back within 1 min/)
+  })
+
+  it('keeps a job in the inbox while ComfyUI is offline, without using up the retry', async () => {
+    let online = false
+    connected.mockImplementation(async () => online)
+    let polls = 0
+    queue.dispose()
+    queue = makeQueue({
+      sleep: async () => {
+        if (++polls === 3) online = true
+      },
+    })
+    queue.setWatching(true)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0].attempt).toBe(1)
+    expect(statuses.some(s => s.waitingForComfy)).toBe(true)
+  })
+
+  it('retries on the engine\'s restart code even when ComfyUI already answers again', async () => {
+    run.mockResolvedValueOnce({ ok: false, error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted' })
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run.mock.calls.map(c => c[0].attempt)).toEqual([1, 2])
+    expect(readJson(path.join(paths.done, 'fox-1', 'result.json')).attempts).toBe(2)
+  })
+
+  it('a restart in both attempts fails the job, with the code in the failed file', async () => {
+    run.mockResolvedValue({ ok: false, error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted' })
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(readJson(path.join(paths.failed, 'fox-1.json'))).toMatchObject({
+      attempts: 2,
+      error: 'ComfyUI restarted during this job.',
+      errorCode: 'comfy-restarted',
+    })
+  })
+
+  it('never retries out of memory, even if ComfyUI went down with it', async () => {
+    run.mockResolvedValue({ ok: false, error: 'CUDA out of memory — try Draft quality or a smaller size.', errorCode: 'out-of-memory' })
+    connected.mockResolvedValueOnce(true).mockResolvedValue(false)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(readJson(path.join(paths.failed, 'fox-1.json'))).toMatchObject({ attempts: 1, errorCode: 'out-of-memory' })
+  })
+
+  it('leaves the job in the inbox when watching is turned off while waiting for ComfyUI', async () => {
+    connected.mockResolvedValue(false)
+    queue.dispose()
+    queue = makeQueue({ sleep: async () => void queue.setWatching(false) })
+    queue.setWatching(true)
+    writeJob('a.json', job())
+    await queue.drain()
+    expect(run).not.toHaveBeenCalled()
+    expect(inbox()).toEqual(['a.json'])
+  })
+})
+
+describe('helpers', () => {
+  it('recognises errors that mean ComfyUI went away', () => {
+    for (const e of ['connect ECONNREFUSED 127.0.0.1:8000', 'fetch failed', 'socket hang up', 'The workflow disappeared from the ComfyUI queue', 'ComfyUI restarted during this job.']) {
+      expect(isComfyRestartError(e)).toBe(true)
+    }
+    for (const e of ['CUDA out of memory', 'The prompt is empty.', 'Checkpoint not found']) expect(isComfyRestartError(e)).toBe(false)
+  })
+
+  it('sniffs image types from their bytes', () => {
+    expect(sniffImageType(PNG)).toBe('image/png')
+    expect(sniffImageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe('image/jpeg')
+    expect(sniffImageType(Buffer.from('RIFF....WEBPVP8 ', 'ascii'))).toBe('image/webp')
+    expect(sniffImageType(Buffer.from('<svg/>'))).toBeNull()
+  })
+})

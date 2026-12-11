@@ -32,6 +32,7 @@
     "replicate": "^1.4.0",
     "tailwind-merge": "^2.6.0",
     "uuid": "^11.0.3",
+    "ws": "^8.18.0",
     "zustand": "^5.0.2"
   },
   "devDependencies": {
@@ -48,6 +49,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@types/uuid": "^10.0.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^4.3.4",
     "@vitest/coverage-v8": "2.1",
     "@vitest/ui": "2.1",

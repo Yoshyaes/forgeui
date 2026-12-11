@@ -42,3 +42,7 @@ nul
 # Temp files
 tmpclaude-*
 coverage/
+
+# ForgeUI job folder (Documents\ForgeUI\jobs): inbox, done and failed are runtime data.
+# Anchored to the repo root so src/services/jobs and src/renderer/lib/jobs are not ignored.
+/jobs/

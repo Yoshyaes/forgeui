@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron'
 import http from 'node:http'
+import NodeWebSocket from 'ws'
 import {
   QUALITY_MODES_V2,
   QualityModeV2,
@@ -10,6 +11,33 @@ import {
 import { createFluxPAGWorkflow, createSDXLPAGWorkflow, PAGFluxOptions, PAGGenerateOptions } from './PAGWorkflow'
 import { createFluxMultiPassWorkflow, createSDXLMultiPassWorkflow, getMultiPassConfig } from './MultiPassWorkflow'
 import { createUpscaleRefineSimpleWorkflow, UPSCALE_MODELS } from './AdvancedUpscaleWorkflow'
+import { COMFY_RESTARTED_MESSAGE } from '../../shared/studio'
+import type { StudioGenerateRequest, StudioGenerateResult, StudioImage, StudioQuality } from '../../shared/studio'
+import { buildStudioWorkflow } from './StudioWorkflow'
+import {
+  buildStudioCapabilities,
+  classifyStudioError,
+  describeComfyError,
+  describeComfyValidationError,
+  parseObjectInfo,
+  planToSettings,
+  planToWorkflowSpec,
+  resolveStudioPlan,
+  resolveStudioPrompts,
+  resolveStudioSeed,
+  type StudioCapabilitiesDetail,
+} from './StudioEngine'
+import { compileStudioPrompt, expandPromptWithLLM, getStylePreferredFamily } from '../ai/StudioPrompt'
+import { getStudioStyle } from '../ai/StudioStyles'
+
+const OLLAMA_URL = 'http://127.0.0.1:11434'
+/** Per-image wait budget. Generous: a cold model load on a GPU shared with Ollama can take minutes. */
+const STUDIO_TIMEOUT_MS: Record<StudioQuality, number> = {
+  draft: 10 * 60 * 1000,
+  standard: 10 * 60 * 1000,
+  high: 20 * 60 * 1000,
+  ultra: 30 * 60 * 1000,
+}
 
 // Default URLs to try - 127.0.0.1 is more reliable on Windows
 // Check common ports: 8188 (default), 8000 (Comfy Desktop legacy), 8001 (Comfy Desktop)
@@ -124,6 +152,17 @@ export interface FluxGenerateOptions extends GenerateImageOptions {
   guidance?: number  // FLUX uses guidance instead of CFG
 }
 
+/**
+ * Electron's main process runs Node 20, which has no global WebSocket, so without this
+ * fallback the progress socket could never connect there. Prefer the global when it
+ * exists (newer Node, and the tests stub it), otherwise use the `ws` package.
+ */
+function getWebSocketCtor(): typeof WebSocket {
+  return typeof globalThis.WebSocket !== 'undefined'
+    ? globalThis.WebSocket
+    : (NodeWebSocket as unknown as typeof WebSocket)
+}
+
 // Model type detection
 export type ModelType = 'sdxl' | 'sdxl-lightning' | 'flux-dev' | 'flux-schnell' | 'sd15' | 'unknown'
 
@@ -207,6 +246,8 @@ class ComfyUIService {
   // WebSocket auto-reconnection state
   private wsReconnectAttempts: number = 0
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null
+  /** Bumped when an open socket closes, so a waiting generation can tell the connection dropped. */
+  private wsDrops: number = 0
   // Capability cache to avoid repeated HTTP requests
   private capabilityCache: {
     fluxCapabilities?: { fluxGuidance: boolean; unetLoader: boolean; dualClipLoader: boolean; modelSamplingFlux: boolean; emptySD3LatentImage: boolean; vaeLoader: boolean }
@@ -231,33 +272,43 @@ class ComfyUIService {
    * Connect to ComfyUI WebSocket for real-time progress
    */
   private async connectWebSocket(): Promise<void> {
-    if (this.wsConnected && this.ws?.readyState === WebSocket.OPEN) {
+    if (this.wsConnected && this.ws?.readyState === getWebSocketCtor().OPEN) {
       return // Already connected
     }
 
     return new Promise((resolve, reject) => {
       try {
         const wsUrl = this.baseUrl.replace('http://', 'ws://').replace('https://', 'wss://')
-        this.ws = new WebSocket(`${wsUrl}/ws?clientId=${this.clientId}`)
+        const socket = new (getWebSocketCtor())(`${wsUrl}/ws?clientId=${this.clientId}`)
+        this.ws = socket
+        let opened = false
+        // A socket that has been replaced (e.g. after a host change) must not touch the current one's state.
+        const current = () => this.ws === socket
 
-        this.ws.onopen = () => {
-          console.log('ComfyUI WebSocket connected')
+        socket.onopen = () => {
+          opened = true
+          if (!current()) return
+          if (this.wsReconnectAttempts > 0) console.log('[ComfyUI] WebSocket reconnected')
           this.wsConnected = true
           this.wsReconnectAttempts = 0
           resolve()
         }
 
-        this.ws.onmessage = (event) => {
+        socket.onmessage = (event) => {
           this.handleWebSocketMessage(event.data)
         }
 
-        this.ws.onerror = (error) => {
-          console.error('ComfyUI WebSocket error:', error)
-          this.wsConnected = false
+        socket.onerror = () => {
+          // The close event follows and says what happened; the error event carries no detail.
+          if (current()) this.wsConnected = false
         }
 
-        this.ws.onclose = () => {
-          console.log('ComfyUI WebSocket closed')
+        socket.onclose = () => {
+          if (!current()) return
+          if (opened) {
+            this.wsDrops++
+            console.log('[ComfyUI] WebSocket closed')
+          }
           this.wsConnected = false
           this.ws = null
           this.scheduleReconnect()
@@ -265,7 +316,7 @@ class ComfyUIService {
 
         // Timeout for connection
         setTimeout(() => {
-          if (!this.wsConnected) {
+          if (!opened) {
             reject(new Error('WebSocket connection timeout'))
           }
         }, 5000)
@@ -284,7 +335,8 @@ class ComfyUIService {
     const delay = Math.min(1000 * Math.pow(2, this.wsReconnectAttempts), 30000) // 1s, 2s, 4s, ... 30s max
     this.wsReconnectAttempts++
 
-    console.log(`[ComfyUI] WebSocket reconnecting in ${delay}ms (attempt ${this.wsReconnectAttempts})`)
+    // One line per outage, not one per attempt.
+    if (this.wsReconnectAttempts === 1) console.log('[ComfyUI] WebSocket reconnecting in the background')
 
     this.wsReconnectTimer = setTimeout(() => {
       this.wsReconnectTimer = null
@@ -294,6 +346,26 @@ class ComfyUIService {
         // Will trigger onclose -> scheduleReconnect again
       })
     }, delay)
+  }
+
+  /**
+   * The health monitor saw ComfyUI come back: reconnect the socket now instead of
+   * waiting out the backoff, and forget capabilities read from the old process.
+   */
+  onServerBack(): void {
+    this.studioCapabilities = null
+    if (!this.wsReconnectTimer) return
+    clearTimeout(this.wsReconnectTimer)
+    this.wsReconnectTimer = null
+    this.wsReconnectAttempts = 0
+    this.connectWebSocket().catch(() => {
+      // onclose schedules the next attempt
+    })
+  }
+
+  /** Is a Studio generation queued or running? The health monitor polls faster while one is. */
+  hasActiveStudioWork(): boolean {
+    return this.studioActive.size > 0
   }
 
   /**
@@ -330,6 +402,7 @@ class ComfyUIService {
               promptId: msgData.prompt_id,
               status: 'running',
               currentNode: msgData.node,
+              ...this.nodeTypeOf(msgData.prompt_id, msgData.node),
             })
           }
           // null node means execution finished
@@ -349,6 +422,7 @@ class ComfyUIService {
               status: 'running',
               currentStep: msgData.value,
               totalSteps: msgData.max,
+              ...(msgData.node ? { currentNode: msgData.node, ...this.nodeTypeOf(msgData.prompt_id, msgData.node) } : {}),
             })
           }
           break
@@ -408,6 +482,7 @@ class ComfyUIService {
       this.mainWindow.webContents.send('comfyui:progress', {
         promptId,
         ...progress,
+        ...(this.studioBatch.get(promptId) ?? {}),
       })
     }
   }
@@ -424,7 +499,7 @@ class ComfyUIService {
    * Get current WebSocket connection status
    */
   isWebSocketConnected(): boolean {
-    return this.wsConnected && this.ws?.readyState === WebSocket.OPEN
+    return this.wsConnected && this.ws?.readyState === getWebSocketCtor().OPEN
   }
 
   /** Expose base URL for use by VideoGenerationService */
@@ -438,7 +513,7 @@ class ComfyUIService {
   }
 
   // Use native http module for more reliable connection checking
-  private httpGet(host: string, port: number, path: string, timeoutMs: number = 3000): Promise<{ ok: boolean; data?: string }> {
+  private httpGet(host: string, port: number, path: string, timeoutMs: number = 3000, quiet: boolean = false): Promise<{ ok: boolean; data?: string }> {
     return new Promise((resolve) => {
       const req = http.request(
         {
@@ -460,12 +535,12 @@ class ComfyUIService {
       )
 
       req.on('error', (err) => {
-        console.log(`ComfyUI HTTP error for ${host}:${port}${path}:`, err.message)
+        if (!quiet) console.log(`ComfyUI HTTP error for ${host}:${port}${path}:`, err.message)
         resolve({ ok: false })
       })
 
       req.on('timeout', () => {
-        console.log(`ComfyUI timeout for ${host}:${port}${path}`)
+        if (!quiet) console.log(`ComfyUI timeout for ${host}:${port}${path}`)
         req.destroy()
         resolve({ ok: false })
       })
@@ -474,46 +549,70 @@ class ComfyUIService {
     })
   }
 
-  async checkConnection(): Promise<{ connected: boolean; models?: string[]; error?: string }> {
-    console.log('ComfyUI: Checking connection using native http...')
+  /** Hosts to try, the one that answered last time first. */
+  private hostOrder(): Array<{ host: string; port: number }> {
+    let current: { host: string; port: number } | null = null
+    try {
+      const url = new URL(this.baseUrl)
+      current = { host: url.hostname, port: Number(url.port) || 80 }
+    } catch {
+      current = null
+    }
+    if (!current) return [...COMFYUI_HOSTS]
+    return [current, ...COMFYUI_HOSTS.filter((h) => !(h.host === current!.host && h.port === current!.port))]
+  }
 
-    // Try each host
-    for (const { host, port } of COMFYUI_HOSTS) {
+  /** Switch to the host that answered. A socket bound to the old host is closed so it reconnects. */
+  private adoptBaseUrl(url: string): void {
+    if (url === this.baseUrl) return
+    console.log(`[ComfyUI] Found at ${url} (was ${this.baseUrl})`)
+    this.baseUrl = url
+    this.studioCapabilities = null
+    if (this.ws) {
+      const old = this.ws
+      this.ws = null
+      this.wsConnected = false
       try {
-        console.log(`ComfyUI: Trying ${host}:${port}...`)
+        old.close()
+      } catch {
+        // already closed
+      }
+      this.scheduleReconnect()
+    }
+  }
 
-        const result = await this.httpGet(host, port, '/system_stats', 3000)
-
-        if (result.ok) {
-          // This host works - update the base URL
-          this.baseUrl = `http://${host}:${port}`
-          console.log(`ComfyUI: Connected at ${this.baseUrl}`)
-
-          // Try to get available checkpoints
-          let models: string[] = []
-          try {
-            const modelsResult = await this.httpGet(host, port, '/object_info/CheckpointLoaderSimple', 3000)
-            if (modelsResult.ok && modelsResult.data) {
-              const data = JSON.parse(modelsResult.data)
-              models = data?.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0] || []
-              console.log(`ComfyUI: Found ${models.length} checkpoints`)
-            }
-          } catch (e) {
-            console.log('ComfyUI: Could not fetch models, but connection is OK')
-          }
-
-          return { connected: true, models }
-        }
-      } catch (error) {
-        const errMsg = error instanceof Error ? error.message : 'Unknown error'
-        console.log(`ComfyUI: Failed to connect to ${host}:${port}:`, errMsg)
-        // Try next host
-        continue
+  /**
+   * Is ComfyUI reachable? Tries the last host that answered, then the others, and
+   * switches to whichever answers. Logs nothing: the health monitor logs changes.
+   */
+  async probeHealth(timeoutMs: number = 2000): Promise<{ connected: boolean; url?: string }> {
+    for (const { host, port } of this.hostOrder()) {
+      const result = await this.httpGet(host, port, '/system_stats', timeoutMs, true)
+      if (result.ok) {
+        this.adoptBaseUrl(`http://${host}:${port}`)
+        return { connected: true, url: this.baseUrl }
       }
     }
+    return { connected: false }
+  }
 
-    console.log('ComfyUI: Not reachable at any URL')
-    return { connected: false, error: 'ComfyUI not reachable at ports 8188 or 8000' }
+  async checkConnection(): Promise<{ connected: boolean; models?: string[]; error?: string }> {
+    const health = await this.probeHealth(3000)
+    if (!health.connected) {
+      return { connected: false, error: 'ComfyUI not reachable at ports 8188, 8001 or 8000' }
+    }
+    let models: string[] = []
+    try {
+      const url = new URL(this.baseUrl)
+      const modelsResult = await this.httpGet(url.hostname, Number(url.port) || 80, '/object_info/CheckpointLoaderSimple', 3000, true)
+      if (modelsResult.ok && modelsResult.data) {
+        const data = JSON.parse(modelsResult.data)
+        models = data?.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0] || []
+      }
+    } catch {
+      // The connection is fine even when the model list cannot be read.
+    }
+    return { connected: true, models }
   }
 
   async getModels(): Promise<string[]> {
@@ -1347,6 +1446,7 @@ class ComfyUIService {
    */
   invalidateCapabilityCache(): void {
     this.capabilityCache = { cachedAt: 0 }
+    this.studioCapabilities = null
   }
 
   /**
@@ -3761,6 +3861,404 @@ class ComfyUIService {
     } catch (error) {
       console.error('[ComfyUI] Error in upscaleVideo:', error)
       return null
+    }
+  }
+
+  // ==========================================
+  // STUDIO ENGINE (single request/response contract — see src/shared/studio.ts)
+  // ==========================================
+
+  private studioCapabilities: { value: StudioCapabilitiesDetail; cachedAt: number } | null = null
+  /** promptId -> position in the current Studio batch, merged into progress events. */
+  private studioBatch: Map<string, { batchIndex: number; batchTotal: number }> = new Map()
+  /** Prompt ids of studio jobs that are queued or running, so a cancel touches only them. */
+  private studioActive: Set<string> = new Set()
+  private studioCancelled: Set<string> = new Set()
+  /** promptId -> { nodeId: class_type } for the Studio workflows in flight, so progress can say what a node is. */
+  private studioNodeTypes: Map<string, Record<string, string>> = new Map()
+
+  private nodeTypeOf(promptId: string, nodeId: string): { currentNodeType?: string } {
+    const type = this.studioNodeTypes.get(promptId)?.[nodeId]
+    return type ? { currentNodeType: type } : {}
+  }
+
+  /**
+   * Cancel studio generations only: removes this engine's pending prompts from the
+   * ComfyUI queue and interrupts the running job if (and only if) it is one of ours.
+   * Other work in the queue (e.g. a video render) is left alone.
+   */
+  async cancelStudio(): Promise<{ success: boolean; cancelled: number }> {
+    const ids = [...this.studioActive]
+    if (ids.length === 0) return { success: true, cancelled: 0 }
+    ids.forEach((id) => this.studioCancelled.add(id))
+    try {
+      await fetch(`${this.baseUrl}/queue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete: ids }),
+      })
+      const queue = await this.getQueueStatus()
+      const runningOurs = queue.running.some((q: any) => ids.includes(q?.prompt_id ?? q?.[1]))
+      if (runningOurs) await fetch(`${this.baseUrl}/interrupt`, { method: 'POST' })
+      return { success: true, cancelled: ids.length }
+    } catch (error) {
+      console.error('[ComfyUI] cancelStudio failed:', error)
+      return { success: false, cancelled: 0 }
+    }
+  }
+  private studioPollMs: number = 750
+
+  private async fetchJson(url: string, timeoutMs: number, init?: RequestInit): Promise<any | null> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const response = await fetch(url, { ...init, signal: controller.signal })
+      if (!response.ok) return null
+      return await response.json()
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Like fetchJson, but says why there is no data: 'down' when the connection was refused
+   * or reset (nothing is listening), 'slow' on a timeout or an HTTP error (ComfyUI is busy).
+   */
+  private async fetchJsonState(url: string, timeoutMs: number): Promise<{ state: 'ok'; data: any } | { state: 'down' | 'slow' }> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const response = await fetch(url, { signal: controller.signal })
+      if (!response.ok) return { state: 'slow' }
+      return { state: 'ok', data: await response.json() }
+    } catch {
+      return { state: controller.signal.aborted ? 'slow' : 'down' }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** Is Ollama up, and is it holding models in VRAM right now? */
+  private async probeOllama(): Promise<{ available: boolean; loadedModels: string[] }> {
+    const ps = await this.fetchJson(`${OLLAMA_URL}/api/ps`, 1500)
+    if (!ps) return { available: false, loadedModels: [] }
+    const loadedModels = Array.isArray(ps.models)
+      ? ps.models.filter((m: any) => (m?.size_vram ?? 0) > 0).map((m: any) => String(m.name ?? m.model))
+      : []
+    return { available: true, loadedModels }
+  }
+
+  /**
+   * What the local install can do: which model families are usable (and with which
+   * file), LoRAs, upscalers, PAG, Ollama. Cached for a minute; failures are not cached.
+   */
+  async getStudioCapabilities(forceRefresh: boolean = false): Promise<StudioCapabilitiesDetail> {
+    const now = Date.now()
+    if (!forceRefresh && this.studioCapabilities && now - this.studioCapabilities.cachedAt < this.CAPABILITY_CACHE_TTL) {
+      return this.studioCapabilities.value
+    }
+
+    const ollamaProbe = this.probeOllama()
+    let objectInfo = await this.fetchJson(`${this.baseUrl}/object_info`, 15000)
+    if (!objectInfo) {
+      // baseUrl may be stale (ComfyUI Desktop uses 8000/8001): rediscover, then retry once.
+      const connection = await this.checkConnection()
+      if (connection.connected) objectInfo = await this.fetchJson(`${this.baseUrl}/object_info`, 15000)
+    }
+    const ollama = await ollamaProbe
+
+    if (!objectInfo) {
+      this.studioCapabilities = null
+      return buildStudioCapabilities(null, ollama)
+    }
+    const value = buildStudioCapabilities(parseObjectInfo(objectInfo), ollama)
+    this.studioCapabilities = { value, cachedAt: now }
+    return value
+  }
+
+  /** Queue a workflow and report ComfyUI's validation error instead of swallowing it. */
+  private async queueStudioPrompt(
+    prompt: Record<string, unknown>,
+    batch?: { batchIndex: number; batchTotal: number }
+  ): Promise<{ promptId: string } | { error: string }> {
+    try {
+      await this.connectWebSocket()
+    } catch (wsError) {
+      console.warn('[ComfyUI] WebSocket connection failed, progress tracking disabled:', wsError)
+    }
+    try {
+      const response = await fetch(`${this.baseUrl}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, client_id: this.clientId }),
+      })
+      const text = await response.text()
+      let body: any = null
+      try {
+        body = JSON.parse(text)
+      } catch {
+        body = text
+      }
+      if (!response.ok || !body?.prompt_id) {
+        const error = describeComfyValidationError(body, `ComfyUI rejected the workflow (HTTP ${response.status}).`)
+        console.error('[ComfyUI] Studio prompt rejected:', error)
+        return { error }
+      }
+      if (batch) this.studioBatch.set(body.prompt_id, batch)
+      const types: Record<string, string> = {}
+      for (const [nodeId, node] of Object.entries(prompt)) {
+        const classType = (node as { class_type?: unknown })?.class_type
+        if (typeof classType === 'string') types[nodeId] = classType
+      }
+      this.studioNodeTypes.set(body.prompt_id, types)
+      this.notifyProgress(body.prompt_id, { promptId: body.prompt_id, status: 'queued' })
+      return { promptId: body.prompt_id }
+    } catch (error) {
+      return { error: `Could not reach ComfyUI at ${this.baseUrl}: ${error instanceof Error ? error.message : String(error)}` }
+    }
+  }
+
+  /**
+   * Wait for a queued prompt and return every image its save node produced, or the real error.
+   *
+   * ComfyUI keeps its queue in memory, so a restart loses the prompt. That shows up as:
+   * - nothing listening for a few polls in a row (Comfy Desktop is restarting), or
+   * - ComfyUI answering but the prompt in neither the queue nor the history: right away
+   *   after the socket dropped (a new process), otherwise after a few polls (the queue was
+   *   cleared or ComfyUI restarted between two polls).
+   * Both end with `restarted: true` and COMFY_RESTARTED_MESSAGE.
+   */
+  private async waitForStudioImages(
+    promptId: string,
+    saveNodeId: string,
+    timeoutMs: number,
+    pollMs: number = this.studioPollMs
+  ): Promise<{ images: Array<{ filename: string; subfolder?: string; type?: string }> } | { error: string; restarted?: boolean }> {
+    const startedAt = Date.now()
+    const dropsAtStart = this.wsDrops
+    let missing = 0
+    let down = 0
+    const MAX_MISSING = 8 // polls with ComfyUI answering but the prompt neither queued nor in history
+    const MAX_DOWN = 3 // polls in a row with nothing listening
+    const restarted = () => {
+      this.promptErrors.delete(promptId)
+      return { error: COMFY_RESTARTED_MESSAGE, restarted: true as const }
+    }
+    // Before giving up, look once for ComfyUI at another address: if it answers there, keep
+    // polling it (the queue/history checks then tell whether the prompt survived).
+    let reprobed = false
+    const movedElsewhere = async (): Promise<boolean> => {
+      if (reprobed) return false
+      reprobed = true
+      const before = this.baseUrl
+      const found = await this.probeHealth()
+      if (!found.connected || this.baseUrl === before) return false
+      down = 0
+      return true
+    }
+
+    while (Date.now() - startedAt < timeoutMs) {
+      if (this.studioCancelled.has(promptId)) return { error: 'Generation was cancelled.' }
+      await new Promise((resolve) => setTimeout(resolve, pollMs))
+
+      const history = await this.fetchJsonState(`${this.baseUrl}/history/${promptId}`, 10000)
+      if (history.state === 'down') {
+        if (++down >= MAX_DOWN && !(await movedElsewhere())) return restarted()
+        continue
+      }
+      down = 0
+      // Busy (slow answer or HTTP error): keep waiting. Loading a big model can stall the server.
+      if (history.state !== 'ok') continue
+      const entry = history.data?.[promptId]
+
+      if (entry) {
+        missing = 0
+        const messages: any[] = entry.status?.messages ?? []
+        if (entry.status?.status_str === 'error') {
+          const failure = messages.find((m) => m?.[0] === 'execution_error')?.[1]
+          const interrupted = messages.some((m) => m?.[0] === 'execution_interrupted')
+          const wsError = this.promptErrors.get(promptId)
+          this.promptErrors.delete(promptId)
+          return { error: interrupted && !failure ? 'Generation was cancelled.' : describeComfyError(failure ?? wsError) }
+        }
+        const images = entry.outputs?.[saveNodeId]?.images
+        if (Array.isArray(images) && images.length > 0) {
+          this.promptErrors.delete(promptId)
+          return { images }
+        }
+        if (entry.status?.completed || entry.status?.status_str === 'success') {
+          return { error: 'ComfyUI finished the workflow but produced no image.' }
+        }
+        continue
+      }
+
+      // Not in history yet. The WebSocket reports failures before history is written.
+      const wsError = this.promptErrors.get(promptId)
+      if (wsError) {
+        this.promptErrors.delete(promptId)
+        return { error: describeComfyError(wsError) }
+      }
+
+      const queue = await this.fetchJsonState(`${this.baseUrl}/queue`, 10000)
+      if (queue.state === 'down') {
+        if (++down >= MAX_DOWN && !(await movedElsewhere())) return restarted()
+        continue
+      }
+      if (queue.state !== 'ok') continue
+      const entries = [...(queue.data?.queue_running ?? []), ...(queue.data?.queue_pending ?? [])]
+      const queued = entries.some((q: any) => q?.prompt_id === promptId || q?.[1] === promptId)
+      if (queued) {
+        missing = 0
+        continue
+      }
+      // Two misses even after a socket drop: the prompt may have finished between the two fetches.
+      const socketDropped = this.wsDrops !== dropsAtStart
+      if (++missing >= (socketDropped ? 2 : MAX_MISSING)) return restarted()
+    }
+
+    return { error: `Timed out after ${Math.round((Date.now() - startedAt) / 1000)}s waiting for ComfyUI. The job may still be running; check the ComfyUI queue.` }
+  }
+
+  /**
+   * Studio generation: routes to the best installed model for the request, applies
+   * the quality tier, and returns every image with its seed plus exactly what was sent.
+   * Never throws and never returns a bare null — failures are in `result.error`.
+   */
+  async generateStudio(request: StudioGenerateRequest): Promise<StudioGenerateResult> {
+    const warnings: string[] = []
+    const fail = (error: string, extra: Partial<StudioGenerateResult> = {}): StudioGenerateResult => {
+      const errorCode = classifyStudioError(error)
+      return {
+        success: false,
+        images: [],
+        ...extra,
+        warnings: warnings.length ? warnings : undefined,
+        error,
+        ...(errorCode ? { errorCode } : {}),
+      }
+    }
+
+    try {
+      if (!request || typeof request !== 'object') return fail('No generation request was provided.')
+      const hasText = [request.prompt, request.promptAffixes?.prefix, request.promptAffixes?.suffix].some(
+        (s) => typeof s === 'string' && s.trim().length > 0
+      )
+      if (!hasText) return fail('The prompt is empty.')
+
+      const capabilities = await this.getStudioCapabilities()
+
+      const style = request.styleId ? getStudioStyle(request.styleId) : undefined
+      if (request.styleId && !style) warnings.push(`Style "${request.styleId}" was not found and was ignored.`)
+      // Only FLUX renders requested lettering reliably, so on Auto a prompt that asks
+      // for specific text overrides the style's usual family.
+      const stylePreferred = getStylePreferredFamily(request.styleId)
+      const asksForText = /["“][^"”]{2,}["”]/.test(request.prompt ?? '')
+      const autoModel = !request.checkpoint && (!request.model || request.model === 'auto')
+      const textToFlux = asksForText && autoModel && stylePreferred !== 'flux' && capabilities.families?.flux?.available === true
+      if (textToFlux && stylePreferred) {
+        warnings.push('The prompt asks for specific text, so Auto used FLUX (the installed model that renders lettering reliably).')
+      }
+      const plan = resolveStudioPlan(request, capabilities, {
+        preferredFamily: textToFlux ? 'flux' : stylePreferred,
+        guidance: style?.recommended?.guidance,
+        cfgNudge: style?.recommended?.cfgNudge,
+      })
+      warnings.push(...plan.warnings)
+      if (!plan.ok) return fail(plan.error)
+
+      const prompts = await resolveStudioPrompts(request, plan, { compileStudioPrompt, expandPromptWithLLM })
+      warnings.push(...prompts.warnings)
+
+      const described: Partial<StudioGenerateResult> = {
+        model: plan.family,
+        checkpoint: plan.checkpoint,
+        positive: prompts.positive,
+        negative: prompts.negative,
+        settings: planToSettings(plan),
+      }
+      if (!prompts.positive.trim()) return fail('The prompt is empty.', described)
+
+      // A model Ollama is holding in VRAM pushes the image model into shared memory.
+      if (capabilities.ollama) {
+        const ollama = await this.probeOllama()
+        if (ollama.loadedModels.length > 0) {
+          warnings.push(
+            `Ollama is holding ${ollama.loadedModels.join(', ')} in GPU memory; generation will be slower until it unloads.`
+          )
+        }
+      }
+
+      let initImageFilename: string | undefined
+      if (plan.initDenoise !== undefined && request.initImage) {
+        const source = request.initImage.image
+        if (/^data:/i.test(source)) {
+          const uploaded = await this.uploadImage(source, `studio_init_${Date.now()}.png`)
+          if (!uploaded) return fail('Could not upload the source image to ComfyUI.', described)
+          initImageFilename = uploaded
+        } else {
+          initImageFilename = source
+        }
+      }
+
+      // One prompt per image: each image then really is reproducible from the seed
+      // reported for it (a latent batch shares one seed), and a failure part-way
+      // through a batch does not lose the images that already finished.
+      const firstSeed = resolveStudioSeed(request.seed)
+      const jobs: Array<{ promptId: string; seed: number; saveNodeId: string; width: number; height: number }> = []
+      let queueError: string | undefined
+      for (let i = 0; i < plan.batchSize; i++) {
+        const seed = firstSeed + i
+        const built = buildStudioWorkflow(
+          planToWorkflowSpec(plan, { positive: prompts.positive, negative: prompts.negative, seed, initImageFilename })
+        )
+        const queued = await this.queueStudioPrompt(built.prompt, { batchIndex: i, batchTotal: plan.batchSize })
+        if ('error' in queued) {
+          queueError = queued.error
+          break
+        }
+        jobs.push({ promptId: queued.promptId, seed, saveNodeId: built.saveNodeId, width: built.outputWidth, height: built.outputHeight })
+        this.studioActive.add(queued.promptId)
+      }
+      if (jobs.length === 0) return fail(queueError ?? 'ComfyUI rejected the workflow.', described)
+
+      const timeoutMs = STUDIO_TIMEOUT_MS[plan.quality] ?? STUDIO_TIMEOUT_MS.standard
+      const images: StudioImage[] = []
+      const errors: string[] = queueError ? [queueError] : []
+      let lostToRestart = false
+      for (const job of jobs) {
+        // A restart loses every prompt still queued, so there is nothing left to wait for.
+        const outcome = lostToRestart
+          ? { error: COMFY_RESTARTED_MESSAGE, restarted: true }
+          : await this.waitForStudioImages(job.promptId, job.saveNodeId, timeoutMs)
+        this.studioBatch.delete(job.promptId)
+        this.studioActive.delete(job.promptId)
+        this.studioCancelled.delete(job.promptId)
+        this.studioNodeTypes.delete(job.promptId)
+        if ('error' in outcome) {
+          if ('restarted' in outcome && outcome.restarted) lostToRestart = true
+          errors.push(outcome.error)
+          continue
+        }
+        for (const image of outcome.images) {
+          images.push({
+            url: `${this.baseUrl}/view?filename=${encodeURIComponent(image.filename)}&subfolder=${encodeURIComponent(image.subfolder || '')}&type=${image.type || 'output'}`,
+            seed: job.seed,
+            width: job.width,
+            height: job.height,
+          })
+        }
+      }
+
+      if (images.length === 0) return fail(errors[0] ?? 'ComfyUI produced no image.', described)
+      if (errors.length > 0) {
+        warnings.push(`${errors.length} of ${plan.batchSize} images failed: ${errors[0]}`)
+      }
+      return { success: true, images, ...described, warnings: warnings.length ? warnings : undefined }
+    } catch (error) {
+      console.error('[ComfyUI] generateStudio failed:', error)
+      return fail(error instanceof Error ? error.message : String(error))
     }
   }
 }

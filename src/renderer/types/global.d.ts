@@ -338,6 +338,11 @@ export interface GenerationProgress {
   currentStep?: number
   totalSteps?: number
   currentNode?: string
+  /** The node's class, e.g. UNETLoader or KSampler (Studio workflows only). */
+  currentNodeType?: string
+  /** Studio batches queue one prompt per image; these say which image this event belongs to (0-based). */
+  batchIndex?: number
+  batchTotal?: number
   preview?: string
   eta?: number
 }
@@ -358,6 +363,12 @@ export interface ForgeAPI {
 
   comfyui: {
     checkConnection: () => Promise<{ connected: boolean; models?: string[]; error?: string }>
+    /** Last result of the main process's health monitor. */
+    getHealth: () => Promise<import('../../shared/comfyHealth').ComfyHealth>
+    /** Checks now (re-detecting host and port) and returns the result. */
+    checkHealth: () => Promise<import('../../shared/comfyHealth').ComfyHealth>
+    /** Called whenever the health monitor's result changes. Returns an unsubscribe function. */
+    onHealth: (callback: (health: import('../../shared/comfyHealth').ComfyHealth) => void) => () => void
     listModels: () => Promise<string[]>
     generateImage: (prompt: string, negativePrompt?: string, options?: object) => Promise<string | null>
     getCheckpoints: () => Promise<string[]>
@@ -441,6 +452,11 @@ export interface ForgeAPI {
     getDebugInfo: () => Promise<object>
     getLastFluxError: () => Promise<string | null>
     clearQueue: () => Promise<void>
+    // Studio engine (src/shared/studio.ts)
+    generateStudio: (request: import('../../shared/studio').StudioGenerateRequest) => Promise<import('../../shared/studio').StudioGenerateResult>
+    getStudioCapabilities: () => Promise<import('../../shared/studio').StudioCapabilities>
+    /** Cancels only the studio engine's own queued/running jobs; other ComfyUI work is untouched. */
+    cancelStudio: () => Promise<{ success: boolean; cancelled: number }>
     fetchImageAsDataUrl: (imageUrl: string) => Promise<string | null>
     // Inpainting / Image editing
     uploadImage: (imageData: string, filename?: string) => Promise<string | null>
@@ -550,6 +566,22 @@ export interface ForgeAPI {
     cacheImage: (imageUrl: string, id: string) => Promise<{ localPath?: string; thumbnailPath?: string; error?: string }>
     repairImages: () => Promise<{ repaired: number; failed: number; skipped: number; total: number; errors: string[] }>
     getImageData: (imagePath: string) => Promise<{ dataUrl?: string; error?: string }>
+  }
+
+  jobs: {
+    setWatching: (on: boolean) => Promise<import('../../shared/jobs').JobFolderStatus>
+    getStatus: () => Promise<import('../../shared/jobs').JobFolderStatus>
+    openFolder: () => Promise<{ ok?: boolean; error?: string }>
+    onStatus: (callback: (status: import('../../shared/jobs').JobFolderStatus) => void) => () => void
+    onRun: (callback: (payload: import('../../shared/jobs').JobRunPayload) => void) => () => void
+    reportResult: (requestId: string, outcome: import('../../shared/jobs').JobRunOutcome) => void
+  }
+
+  assets: {
+    saveFiles: (payload: {
+      files: Array<{ name: string; dataUrl?: string; text?: string }>
+      suggestedFolderName?: string
+    }) => Promise<{ success: boolean; directory?: string; written?: string[]; error?: string; canceled?: boolean }>
   }
 
   dialog: {

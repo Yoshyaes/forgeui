@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
 export type LeftSidebarTab = 'layers' | 'ai' | 'library' | 'smart' | 'tokens' | 'assets'
-export type RightSidebarTab = 'design' | 'ai' | 'generate' | 'gallery' | 'video' | 'sketch' | 'code' | 'keys' | 'usage'
+export type RightSidebarTab = 'design' | 'ai' | 'generate' | 'gameassets' | 'gallery' | 'video' | 'sketch' | 'code' | 'keys' | 'usage'
 
 interface UIState {
   // Panel visibility

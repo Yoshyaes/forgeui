@@ -22,6 +22,7 @@ import {
   Ungroup,
 } from 'lucide-react'
 import { useCanvasStore, CanvasObject } from '../../stores'
+import { canvasShortcutScopeProps } from '../../lib/shortcutScope'
 
 const getObjectIcon = (type: CanvasObject['type']) => {
   switch (type) {
@@ -266,7 +267,7 @@ export const LayerTree: FC = () => {
   }
 
   return (
-    <div className="h-full flex flex-col">
+    <div {...canvasShortcutScopeProps} className="h-full flex flex-col outline-none">
       {/* Header */}
       <div className="p-3 border-b border-neutral-800">
         <h2 className="text-sm font-medium text-neutral-300">Layers</h2>

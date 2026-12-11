@@ -2,6 +2,7 @@ import { FC, useRef, useState } from 'react'
 import { Heart, Trash2, Download, Expand, Film, Maximize2 } from 'lucide-react'
 import type { GeneratedVideoSummary } from '../../types/global'
 import { useVideoStore } from '../../stores'
+import { toLocalFileUrl } from '../../../shared/localFileUrl'
 
 interface VideoCardProps {
   video: GeneratedVideoSummary
@@ -85,7 +86,7 @@ export const VideoCard: FC<VideoCardProps> = ({ video, onExpand, onUpscale }) =>
         {/* Thumbnail image */}
         {video.thumbnailPath && !isHovering && (
           <img
-            src={`local-file://${video.thumbnailPath.replace(/\\/g, '/')}`}
+            src={toLocalFileUrl(video.thumbnailPath)}
             alt={video.prompt}
             className="w-full h-full object-cover"
             onError={(e) => { (e.target as HTMLImageElement).style.display = 'none' }}

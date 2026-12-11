@@ -18,11 +18,146 @@ import {
 import { cloudAIService, apiKeyManager, APIKeys, PipelineConfig, replicateProvider } from './services/cloud';
 import { promptEnhancer, STYLE_PRESETS, PromptCategory } from './services/ai';
 import fs from 'node:fs';
+import type { StudioGenerateRequest } from './shared/studio';
+import { localFileRoots, resolveAllowedPath, resolveLocalFileRequest } from './services/files/localFileProtocol';
+import { ensureJobFolders, jobPaths, JobQueue } from './services/jobs/JobQueue';
+import { JobBridge } from './services/jobs/jobBridge';
+import { ComfyHealthMonitor } from './services/comfyui/ComfyHealthMonitor';
+
+/** Folders whose files may be handed to the renderer (local-file: and gallery:get-image-data). */
+function allowedFileRoots(): string[] {
+  return localFileRoots({ userData: app.getPath('userData'), documents: app.getPath('documents') });
+}
+
+export interface SaveAssetFile {
+  /** Relative path inside the chosen folder. Forward-slash subfolders allowed. */
+  name: string;
+  dataUrl?: string;
+  text?: string;
+}
+
+export interface SaveAssetFilesResult {
+  success: boolean;
+  directory?: string;
+  written?: string[];
+  error?: string;
+  canceled?: boolean;
+}
+
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+const UNSAFE_SEGMENT = /[<>:"|?*\x00-\x1f\\]/;
+
+/**
+ * Resolve a caller-supplied relative file name inside `directory`.
+ * Returns null for anything that could escape it: absolute paths, drive letters,
+ * backslashes, `..`/`.` segments, empty segments, or reserved characters.
+ */
+export function resolveAssetPath(directory: string, name: unknown): string | null {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 512) return null;
+  if (name.startsWith('/') || path.isAbsolute(name)) return null;
+  const segments = name.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') return null;
+    if (UNSAFE_SEGMENT.test(segment)) return null;
+    if (segment.endsWith('.') || segment.endsWith(' ')) return null;
+    if (WINDOWS_RESERVED.test(segment)) return null;
+  }
+  const base = path.resolve(directory);
+  const target = path.resolve(base, ...segments);
+  if (target !== base && !target.startsWith(base + path.sep)) return null;
+  return target === base ? null : target;
+}
+
+function decodeAssetFile(file: SaveAssetFile): Buffer | null {
+  if (typeof file.dataUrl === 'string') {
+    const match = /^data:([^;,]*)((?:;[^;,]*)*),(.*)$/s.exec(file.dataUrl);
+    if (!match) return null;
+    return /;base64/i.test(match[2]) ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]), 'utf8');
+  }
+  if (typeof file.text === 'string') return Buffer.from(file.text, 'utf8');
+  return null;
+}
+
+/** Write a set of files under `directory` (optionally inside a new subfolder). Validates every name before writing anything. */
+export function writeAssetFiles(directory: string, files: SaveAssetFile[], suggestedFolderName?: string): SaveAssetFilesResult {
+  let targetDir = directory;
+  if (suggestedFolderName) {
+    const sub = resolveAssetPath(directory, suggestedFolderName.trim());
+    if (!sub || suggestedFolderName.includes('/')) return { success: false, error: `Invalid folder name: ${suggestedFolderName}` };
+    targetDir = sub;
+  }
+
+  const planned: Array<{ target: string; data: Buffer }> = [];
+  for (const file of files) {
+    const target = resolveAssetPath(targetDir, file?.name);
+    if (!target) return { success: false, error: `Unsafe or invalid file name: ${String(file?.name)}` };
+    const data = decodeAssetFile(file);
+    if (!data) return { success: false, error: `File "${file.name}" has no usable dataUrl or text content` };
+    planned.push({ target, data });
+  }
+
+  const written: string[] = [];
+  try {
+    for (const { target, data } of planned) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, data);
+      written.push(target);
+    }
+  } catch (err) {
+    return { success: false, directory: targetDir, written, error: err instanceof Error ? err.message : String(err) };
+  }
+  return { success: true, directory: targetDir, written };
+}
 
 declare const MAIN_WINDOW_VITE_DEV_SERVER_URL: string | undefined;
 declare const MAIN_WINDOW_VITE_NAME: string;
 
 let mainWindow: BrowserWindow | null = null;
+
+// Job folder (Documents\ForgeUI\jobs). The queue watches the inbox; each job runs in the app
+// window through the Generate panel's own path, via the bridge.
+const jobBridge = new JobBridge(() =>
+  mainWindow && !mainWindow.isDestroyed() ? { send: (channel, payload) => mainWindow?.webContents.send(channel, payload) } : null
+);
+let jobQueue: JobQueue | null = null;
+
+// ComfyUI health, polled from here so the status light, the Generate panel and the job folder
+// all see the same answer. 5s while something is generating, 15s otherwise.
+let studioCallsInFlight = 0;
+let comfyHealth: ComfyHealthMonitor | null = null;
+
+export function getComfyHealth(): ComfyHealthMonitor {
+  if (!comfyHealth) {
+    comfyHealth = new ComfyHealthMonitor({
+      probe: () => comfyuiService.probeHealth(),
+      isBusy: () => studioCallsInFlight > 0 || comfyuiService.hasActiveStudioWork() || Boolean(jobQueue?.getStatus().running),
+      onChange: (health) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('comfyui:health', health);
+      },
+      onReconnect: () => comfyuiService.onServerBack(),
+    });
+  }
+  return comfyHealth;
+}
+
+export function getJobQueue(): JobQueue {
+  if (!jobQueue) {
+    const paths = jobPaths(app.getPath('documents'));
+    const images = path.join(app.getPath('userData'), 'images');
+    jobQueue = new JobQueue({
+      paths,
+      initImageRoots: [paths.root, images],
+      galleryRoots: [images],
+      run: (payload) => jobBridge.run(payload),
+      isComfyConnected: async () => (await getComfyHealth().checkNow()).connected,
+      onStatus: (status) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('jobs:status', status);
+        comfyHealth?.poke();
+      },
+    });
+  }
+  return jobQueue;
+}
 
 // IPC Handlers
 // Exported so the handlers can be registered against a mocked ipcMain in tests.
@@ -46,11 +181,11 @@ export function setupIpcHandlers() {
 
   // ComfyUI handlers
   ipcMain.handle('comfyui:check-connection', async () => {
-    console.log('IPC: comfyui:check-connection called');
-    const result = await comfyuiService.checkConnection();
-    console.log('IPC: comfyui:check-connection result:', result.connected ? 'Connected' : 'Not connected');
-    return result;
+    return comfyuiService.checkConnection();
   });
+
+  ipcMain.handle('comfyui:get-health', () => getComfyHealth().get());
+  ipcMain.handle('comfyui:check-health', () => getComfyHealth().checkNow());
 
   ipcMain.handle('comfyui:list-models', async () => {
     return comfyuiService.getModels();
@@ -355,6 +490,39 @@ export function setupIpcHandlers() {
 
   ipcMain.handle('comfyui:get-debug-info', async () => {
     return comfyuiService.getDebugInfo();
+  });
+
+  // Studio engine: one request/response contract for every image generation (src/shared/studio.ts)
+  ipcMain.handle('comfyui:generate-studio', async (_event, request: StudioGenerateRequest) => {
+    studioCallsInFlight++;
+    comfyHealth?.poke();
+    try {
+      return await comfyuiService.generateStudio(request);
+    } finally {
+      studioCallsInFlight--;
+    }
+  });
+
+  ipcMain.handle('comfyui:cancel-studio', async () => {
+    return comfyuiService.cancelStudio();
+  });
+
+  ipcMain.handle('comfyui:get-studio-capabilities', async () => {
+    return comfyuiService.getStudioCapabilities();
+  });
+
+  // Save a set of generated files (images as data URLs, text such as JSON/atlas metadata) into a folder the user picks
+  ipcMain.handle('assets:save-files', async (_event, payload?: { files?: SaveAssetFile[]; suggestedFolderName?: string }): Promise<SaveAssetFilesResult> => {
+    try {
+      const files = payload?.files;
+      if (!Array.isArray(files) || files.length === 0) return { success: false, error: 'No files to save' };
+      const options = { title: 'Choose a folder to save into', properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'> };
+      const result = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
+      if (!result || result.canceled || !result.filePaths?.length) return { success: false, canceled: true };
+      return writeAssetFiles(result.filePaths[0], files, payload?.suggestedFolderName);
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   ipcMain.handle('comfyui:get-last-flux-error', async () => {
@@ -694,23 +862,49 @@ export function setupIpcHandlers() {
     }
   });
 
-  // Get image as base64 data URL for display
+  // Get image as base64 data URL for display. Only files in the allowed folders (cached
+  // gallery images and thumbnails, videos, the job folder) are read.
   ipcMain.handle('gallery:get-image-data', async (_event, imagePath: string) => {
-    console.log('[gallery:get-image-data] Requested path:', imagePath);
+    const allowed = resolveAllowedPath(imagePath, allowedFileRoots());
+    if ('error' in allowed) {
+      console.warn(`[gallery:get-image-data] refused (${allowed.error}): ${String(imagePath)}`);
+      return { error: 'Access denied' };
+    }
     try {
-      if (!imagePath || !fs.existsSync(imagePath)) {
-        console.log('[gallery:get-image-data] File not found:', imagePath);
-        return { error: 'File not found' };
-      }
-      const buffer = fs.readFileSync(imagePath);
-      const base64 = buffer.toString('base64');
-      const mimeType = imagePath.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
-      console.log('[gallery:get-image-data] Success, returning base64 data URL for:', imagePath);
-      return { dataUrl: `data:${mimeType};base64,${base64}` };
+      if (!fs.existsSync(allowed.path)) return { error: 'File not found' };
+      const buffer = fs.readFileSync(allowed.path);
+      const mimeType = allowed.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+      return { dataUrl: `data:${mimeType};base64,${buffer.toString('base64')}` };
     } catch (error) {
-      console.error('[gallery:get-image-data] Error reading file:', imagePath, error);
+      console.error(`[gallery:get-image-data] could not read ${allowed.path}:`, error);
       return { error: error instanceof Error ? error.message : 'Failed to read image' };
     }
+  });
+
+  // Job folder. The window turns watching on once it can run jobs (and off with the setting).
+  ipcMain.handle('jobs:set-watching', async (_event, on: unknown) => {
+    return getJobQueue().setWatching(on === true);
+  });
+
+  ipcMain.handle('jobs:get-status', async () => {
+    return getJobQueue().getStatus();
+  });
+
+  ipcMain.handle('jobs:open-folder', async () => {
+    const paths = jobPaths(app.getPath('documents'));
+    try {
+      ensureJobFolders(paths);
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : 'Could not create the job folder' };
+    }
+    const error = await shell.openPath(paths.root);
+    return error ? { error } : { ok: true };
+  });
+
+  ipcMain.on('jobs:result', (event, requestId: unknown, outcome: unknown) => {
+    // Only the app window may answer for a job.
+    if (mainWindow && !mainWindow.isDestroyed() && event.sender !== mainWindow.webContents) return;
+    jobBridge.settle(requestId, outcome);
   });
 
   // Repair gallery images - re-cache images that don't have local paths
@@ -964,6 +1158,16 @@ function createWindow() {
     console.error('Failed to load:', errorCode, errorDescription);
   });
 
+  // A reload or crash takes the window's half of any running job with it. The window turns
+  // watching back on once it has loaded again.
+  const windowLost = (reason: string) => {
+    jobBridge.failAll(reason);
+    jobQueue?.setWatching(false);
+  };
+  mainWindow.webContents.on('did-start-loading', () => windowLost('The ForgeUI window reloaded during the job.'));
+  mainWindow.webContents.on('render-process-gone', () => windowLost('The ForgeUI window crashed during the job.'));
+  mainWindow.on('closed', () => windowLost('The ForgeUI window was closed during the job.'));
+
   // Set main window for streaming
   ollamaService.setMainWindow(mainWindow);
   videoGenerationService.setMainWindow(mainWindow);
@@ -1013,33 +1217,39 @@ if (!process.env.VITEST) {
   ]);
 
   app.whenReady().then(() => {
-    // Register protocol handler for local files
+    // Serves files to the renderer, only from the folders ForgeUI writes (cached images,
+    // cached videos, the job folder). URLs come from shared/localFileUrl.
+    const allowedLocalFileRoots = allowedFileRoots();
     protocol.handle('local-file', (request) => {
-      // Extract path from URL - handle both forward and back slashes
-      let filePath = decodeURIComponent(request.url.replace('local-file://', ''));
-
-      // On Windows, convert forward slashes back to backslashes for proper path handling
-      if (process.platform === 'win32') {
-        filePath = filePath.replace(/\//g, '\\');
+      const resolved = resolveLocalFileRequest(request.url, allowedLocalFileRoots);
+      if ('error' in resolved) {
+        console.warn(`[local-file] refused (${resolved.error}): ${request.url}`);
+        return new Response(null, { status: 403 });
       }
-
-      const fileUrl = pathToFileURL(filePath).toString();
-      console.log(`[local-file protocol] Request: ${request.url}`);
-      console.log(`[local-file protocol] Resolved path: ${filePath}`);
-      console.log(`[local-file protocol] File URL: ${fileUrl}`);
-      console.log(`[local-file protocol] Exists: ${fs.existsSync(filePath)}`);
-      return net.fetch(fileUrl);
+      if (!fs.existsSync(resolved.path)) {
+        console.warn(`[local-file] not found: ${resolved.path}`);
+        return new Response(null, { status: 404 });
+      }
+      return net.fetch(pathToFileURL(resolved.path).toString());
     });
 
     // Initialize database
     databaseService.initialize();
+    try {
+      ensureJobFolders(jobPaths(app.getPath('documents')));
+    } catch (error) {
+      console.error('[jobs] could not create the job folder:', error);
+    }
     videoGenerationService.initialize();
 
     setupIpcHandlers();
     createWindow();
+    getComfyHealth().start();
   });
 
   app.on('before-quit', () => {
+    comfyHealth?.stop();
+    jobQueue?.dispose();
     databaseService.close();
   });
 }

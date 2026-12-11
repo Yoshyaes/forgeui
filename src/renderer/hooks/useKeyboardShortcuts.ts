@@ -10,6 +10,7 @@ import {
   Tool,
 } from '../stores'
 import { useUIStore } from '../stores/uiStore'
+import { isAppShortcutTarget, isCanvasShortcutTarget } from '../lib/shortcutScope'
 import { v4 as uuidv4 } from 'uuid'
 
 const toolKeyMap: Record<string, Tool> = {
@@ -60,34 +61,11 @@ export function useKeyboardShortcuts() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ignore if typing in an input
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
-        return
-      }
-
       const key = e.key.toLowerCase()
       const isCtrlOrCmd = e.ctrlKey || e.metaKey
 
-      // Undo: Ctrl/Cmd + Z
-      if (isCtrlOrCmd && key === 'z' && !e.shiftKey) {
-        e.preventDefault()
-        if (canUndo()) {
-          undo()
-        }
-        return
-      }
-
-      // Redo: Ctrl/Cmd + Shift + Z or Ctrl/Cmd + Y
-      if ((isCtrlOrCmd && key === 'z' && e.shiftKey) || (isCtrlOrCmd && key === 'y')) {
-        e.preventDefault()
-        if (canRedo()) {
-          redo()
-        }
-        return
-      }
+      // App shortcuts work from anywhere except a text field.
+      if (!isAppShortcutTarget(e.target)) return
 
       // Save: Ctrl/Cmd + S
       if (isCtrlOrCmd && key === 's' && !e.shiftKey) {
@@ -109,6 +87,41 @@ export function useKeyboardShortcuts() {
       if (isCtrlOrCmd && key === 'o') {
         e.preventDefault()
         window.dispatchEvent(new CustomEvent('forge:open-project'))
+        return
+      }
+
+      // Preferences: Ctrl/Cmd + ,
+      if (isCtrlOrCmd && key === ',') {
+        e.preventDefault()
+        openPreferences()
+        return
+      }
+
+      // Keyboard Shortcuts: Ctrl/Cmd + /
+      if (isCtrlOrCmd && key === '/') {
+        e.preventDefault()
+        openKeyboardShortcuts()
+        return
+      }
+
+      // Everything below acts on the canvas: only with focus in the canvas or the layers list.
+      if (!isCanvasShortcutTarget(e.target)) return
+
+      // Undo: Ctrl/Cmd + Z
+      if (isCtrlOrCmd && key === 'z' && !e.shiftKey) {
+        e.preventDefault()
+        if (canUndo()) {
+          undo()
+        }
+        return
+      }
+
+      // Redo: Ctrl/Cmd + Shift + Z or Ctrl/Cmd + Y
+      if ((isCtrlOrCmd && key === 'z' && e.shiftKey) || (isCtrlOrCmd && key === 'y')) {
+        e.preventDefault()
+        if (canRedo()) {
+          redo()
+        }
         return
       }
 
@@ -198,8 +211,15 @@ export function useKeyboardShortcuts() {
         return
       }
 
+      // Deselect All: Ctrl/Cmd + Shift + A
+      if (isCtrlOrCmd && key === 'a' && e.shiftKey) {
+        e.preventDefault()
+        clearSelection()
+        return
+      }
+
       // Select All: Ctrl/Cmd + A
-      if (isCtrlOrCmd && key === 'a') {
+      if (isCtrlOrCmd && key === 'a' && !e.shiftKey) {
         e.preventDefault()
         const allIds = Array.from(objectsRef.current.keys())
         setSelection(allIds)
@@ -289,27 +309,6 @@ export function useKeyboardShortcuts() {
           // Delete objects
           currentSelectedIds.forEach((id) => deleteObject(id))
         }
-        return
-      }
-
-      // Deselect All: Ctrl/Cmd + Shift + A
-      if (isCtrlOrCmd && key === 'a' && e.shiftKey) {
-        e.preventDefault()
-        clearSelection()
-        return
-      }
-
-      // Preferences: Ctrl/Cmd + ,
-      if (isCtrlOrCmd && key === ',') {
-        e.preventDefault()
-        openPreferences()
-        return
-      }
-
-      // Keyboard Shortcuts: Ctrl/Cmd + /
-      if (isCtrlOrCmd && key === '/') {
-        e.preventDefault()
-        openKeyboardShortcuts()
         return
       }
 

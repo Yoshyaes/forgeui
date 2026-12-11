@@ -45,39 +45,24 @@ export function ImageCard({ image, variant }: ImageCardProps) {
 
   const isSelected = selectedImageIds.includes(image.id)
 
-  // Load image data from local path if available
+  // Prefer a locally-cached copy when one is recorded (video thumbnails set this;
+  // image generations currently don't, so this is a no-op for plain images and they
+  // just load from image.imageUrl, the <img> tag's own src).
   useEffect(() => {
     const loadImage = async () => {
       const pathToLoad = image.localPath || image.thumbnailPath
-      console.log('[ImageCard] Loading image:', image.id)
-      console.log('[ImageCard] localPath:', image.localPath)
-      console.log('[ImageCard] thumbnailPath:', image.thumbnailPath)
-      console.log('[ImageCard] pathToLoad:', pathToLoad)
-      console.log('[ImageCard] forgeAPI exists:', !!window.forgeAPI)
-      console.log('[ImageCard] gallery exists:', !!window.forgeAPI?.gallery)
-      console.log('[ImageCard] getImageData exists:', !!window.forgeAPI?.gallery?.getImageData)
+      if (!pathToLoad || !window.forgeAPI?.gallery?.getImageData) return
 
-      if (pathToLoad && window.forgeAPI?.gallery?.getImageData) {
-        try {
-          console.log('[ImageCard] Calling getImageData with path:', pathToLoad)
-          const result = await window.forgeAPI.gallery.getImageData(pathToLoad)
-          console.log('[ImageCard] IPC result:', JSON.stringify(result).substring(0, 200))
-
-          if (result.dataUrl) {
-            console.log('[ImageCard] Setting imageSrc, dataUrl length:', result.dataUrl.length)
-            setImageSrc(result.dataUrl)
-            setImageError(false)
-          } else {
-            console.warn('[ImageCard] Failed - no dataUrl, error:', result.error)
-            setImageError(true)
-          }
-        } catch (err) {
-          console.error('[ImageCard] Exception calling getImageData:', err)
-          setImageError(true)
+      try {
+        const result = await window.forgeAPI.gallery.getImageData(pathToLoad)
+        if (result.dataUrl) {
+          setImageSrc(result.dataUrl)
+          setImageError(false)
         }
-      } else {
-        console.log('[ImageCard] Skipping IPC call - pathToLoad:', !!pathToLoad, 'API available:', !!window.forgeAPI?.gallery?.getImageData)
-        setImageError(true)
+        // else: leave imageSrc at image.imageUrl — the <img> tag's own onError
+        // handles a genuine failure instead of giving up before trying it.
+      } catch {
+        // Same fallback: keep image.imageUrl as the src.
       }
     }
     loadImage()

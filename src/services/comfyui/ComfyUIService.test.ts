@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 // --- node:http mock: a path-keyed responder table the tests populate ---------
-const httpMock = vi.hoisted(() => ({ responders: new Map<string, { statusCode: number; body: string }>() }))
+// Keys are a path ("/system_stats", any host) or host:port plus path ("127.0.0.1:8001/system_stats").
+const httpMock = vi.hoisted(() => ({ responders: new Map<string, { statusCode: number; body: string }>(), calls: [] as string[] }))
 
 vi.mock('node:http', () => {
   const { EventEmitter } = require('node:events')
@@ -10,7 +11,8 @@ vi.mock('node:http', () => {
       request: (options: any, cb: (res: any) => void) => {
         const req: any = new EventEmitter()
         req.end = () => {
-          const r = httpMock.responders.get(options.path)
+          httpMock.calls.push(`${options.hostname}:${options.port}${options.path}`)
+          const r = httpMock.responders.get(`${options.hostname}:${options.port}${options.path}`) ?? httpMock.responders.get(options.path)
           if (!r) {
             setTimeout(() => req.emit('error', new Error('ECONNREFUSED')), 0)
             return
@@ -71,6 +73,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
   vi.spyOn(console, 'debug').mockImplementation(() => {})
   httpMock.responders.clear()
+  httpMock.calls.length = 0
   vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket)
   vi.stubGlobal('fetch', vi.fn())
   // Reset singleton state between tests.
@@ -159,6 +162,83 @@ describe('checkConnection', () => {
   })
 })
 
+describe('probeHealth (the health monitor\'s check)', () => {
+  it('tries the last host that answered first, and stops there', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    httpMock.responders.set('127.0.0.1:8000/system_stats', { statusCode: 200, body: '{}' })
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: true, url: 'http://127.0.0.1:8000' })
+    expect(httpMock.calls).toEqual(['127.0.0.1:8000/system_stats'])
+  })
+
+  it('re-detects the host and port when the old one stops answering', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    httpMock.responders.set('127.0.0.1:8001/system_stats', { statusCode: 200, body: '{}' })
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: true, url: 'http://127.0.0.1:8001' })
+    expect(comfyuiService.getBaseUrl()).toBe('http://127.0.0.1:8001')
+    expect(httpMock.calls[0]).toBe('127.0.0.1:8000/system_stats')
+  })
+
+  it('reports unreachable without logging a line per port', async () => {
+    const logSpy = vi.mocked(console.log)
+    logSpy.mockClear()
+    expect(await comfyuiService.probeHealth()).toEqual({ connected: false })
+    expect(httpMock.calls).toHaveLength(6)
+    expect(logSpy).not.toHaveBeenCalled()
+  })
+
+  it('checkConnection uses the same order, so a working 8000 is not preceded by refused 8188 and 8001', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    httpMock.responders.set('127.0.0.1:8000/system_stats', { statusCode: 200, body: '{}' })
+    httpMock.responders.set('127.0.0.1:8000/object_info/CheckpointLoaderSimple', {
+      statusCode: 200,
+      body: JSON.stringify({ CheckpointLoaderSimple: { input: { required: { ckpt_name: [['m.safetensors']] } } } }),
+    })
+    expect(await comfyuiService.checkConnection()).toEqual({ connected: true, models: ['m.safetensors'] })
+    expect(httpMock.calls).toEqual(['127.0.0.1:8000/system_stats', '127.0.0.1:8000/object_info/CheckpointLoaderSimple'])
+  })
+
+  it('moves an open socket to the new host', async () => {
+    svc.baseUrl = 'http://127.0.0.1:8000'
+    await svc.connectWebSocket()
+    const old = FakeWebSocket.last!
+    httpMock.responders.set('127.0.0.1:8001/system_stats', { statusCode: 200, body: '{}' })
+    await comfyuiService.probeHealth()
+    expect(old.readyState).toBe(3)
+    expect(svc.wsReconnectTimer).not.toBeNull()
+    // The replaced socket's close must not count as a drop of the current connection.
+    expect(svc.wsDrops).toBe(0)
+  })
+})
+
+describe('socket drops and reconnects', () => {
+  it('counts a drop only for a socket that was open', async () => {
+    await svc.connectWebSocket()
+    FakeWebSocket.last!.close()
+    expect(svc.wsDrops).toBe(1)
+    expect(comfyuiService.isWebSocketConnected()).toBe(false)
+    expect(svc.wsReconnectTimer).not.toBeNull()
+  })
+
+  it('onServerBack reconnects at once instead of waiting out the backoff', async () => {
+    await svc.connectWebSocket()
+    FakeWebSocket.last!.close()
+    svc.wsReconnectAttempts = 5 // a long outage: the next scheduled try would be 30s away
+    const before = FakeWebSocket.last
+    comfyuiService.onServerBack()
+    expect(svc.wsReconnectTimer).toBeNull()
+    expect(FakeWebSocket.last).not.toBe(before)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(comfyuiService.isWebSocketConnected()).toBe(true)
+  })
+
+  it('onServerBack leaves a healthy socket alone', async () => {
+    await svc.connectWebSocket()
+    const socket = FakeWebSocket.last
+    comfyuiService.onServerBack()
+    expect(FakeWebSocket.last).toBe(socket)
+  })
+})
+
 describe('object_info fetches', () => {
   it('parses checkpoint and sampler lists, returning [] on failure', async () => {
     const fetchMock = fetch as unknown as ReturnType<typeof vi.fn>
@@ -220,6 +300,18 @@ describe('progress message handling', () => {
   function deliver(message: object) {
     svc.handleWebSocketMessage(JSON.stringify(message))
   }
+
+  it('names the node class for Studio prompts, so the UI can tell loading from sampling', () => {
+    const updates: any[] = []
+    svc.studioNodeTypes.set('p9', { unet: 'UNETLoader', sample: 'KSampler' })
+    const dispose = comfyuiService.onProgress('p9', (p) => updates.push(p))
+    deliver({ type: 'executing', data: { prompt_id: 'p9', node: 'unet' } })
+    deliver({ type: 'progress', data: { prompt_id: 'p9', node: 'sample', value: 1, max: 20 } })
+    deliver({ type: 'executing', data: { prompt_id: 'p9', node: 'other' } })
+    expect(updates.map((u) => u.currentNodeType)).toEqual(['UNETLoader', 'KSampler', undefined])
+    dispose()
+    svc.studioNodeTypes.delete('p9')
+  })
 
   it('drives a registered progress callback through the generation lifecycle', () => {
     const updates: any[] = []
