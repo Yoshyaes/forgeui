@@ -17,6 +17,8 @@ export interface JobGameAsset {
 
 /** A job after validation. Only these keys are accepted in a job file. */
 export interface JobSpec {
+  /** Omitted or "image". */
+  kind?: 'image'
   id: string
   prompt: string
   negativePrompt?: string
@@ -35,6 +37,69 @@ export interface JobSpec {
   gameAsset?: JobGameAsset
   /** Output file base name. Defaults to the id. */
   outName?: string
+  /** Append UNBRANDED_PROMPT_SUFFIX: plain uniforms with no logos (FLUX ignores "no logo" negatives). */
+  unbranded?: boolean
+}
+
+export type VideoJobModel = 'wan-i2v' | 'wan-t2v' | 'ltx'
+
+/** A video job after validation (`"kind": "video"`). Defaults are filled in. */
+export interface VideoJobSpec {
+  kind: 'video'
+  id: string
+  model: VideoJobModel
+  prompt: string
+  negativePrompt?: string
+  /** Required for wan-i2v; with ltx it makes an image-to-video run; not allowed for wan-t2v. */
+  initImagePath?: string
+  width: number
+  height: number
+  frames: number
+  fps: number
+  steps: number
+  seed?: number
+  outName?: string
+  unbranded?: boolean
+}
+
+export type AnyJobSpec = JobSpec | VideoJobSpec
+
+export const isVideoJob = (job: AnyJobSpec): job is VideoJobSpec => job.kind === 'video'
+
+/** Main process: how a video job went. */
+export type VideoJobOutcome =
+  | {
+      ok: true
+      /** The gallery's cached MP4, copied into done\<id>\. */
+      videoPath: string
+      /** The first frame as PNG, when ffmpeg could extract it. */
+      posterPath?: string
+      prompt: string
+      negativePrompt?: string
+      model: string
+      seed?: number
+      width: number
+      height: number
+      frames: number
+      fps: number
+      steps: number
+      galleryId: string
+      warnings: string[]
+      durationMs: number
+    }
+  | { ok: false; error: string; errorCode?: string }
+
+/**
+ * Positive wording that keeps logos off uniforms. FLUX ignores negative prompts, so "no
+ * logos" in a negative did nothing; spelling out the plain version in the prompt does.
+ */
+export const UNBRANDED_PROMPT_SUFFIX =
+  'plain unbranded jersey with no manufacturer logo, no league shield, no patches, solid helmet with no stripe and no decal'
+
+export function applyUnbranded(prompt: string, unbranded: boolean | undefined): string {
+  if (!unbranded) return prompt
+  const trimmed = prompt.trim().replace(/[\s,.;]+$/, '')
+  return `${trimmed}, ${UNBRANDED_PROMPT_SUFFIX}`
 }
 
 /** Main to renderer: run this job now. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildJobRequest } from './buildJobRequest'
-import type { JobSpec } from '../../../shared/jobs'
+import { UNBRANDED_PROMPT_SUFFIX, type JobSpec } from '../../../shared/jobs'
 import type { StudioCaps } from '../../components/ai/generate/studioOptions'
 
 const caps = (available: Partial<Record<'flux' | 'sdxl' | 'illustrious' | 'sdxl-lightning', boolean>> = {}): StudioCaps => ({
@@ -67,5 +67,24 @@ describe('buildJobRequest: gameAsset jobs use the Game Asset Studio builder', ()
     const { request } = buildJobRequest({ ...sprite, seed: 77, initImagePath: 'a.png', denoise: 0.5 }, caps(), 'data:image/png;base64,AAA')
     expect(request.seed).toBe(77)
     expect(request.initImage).toEqual({ image: 'data:image/png;base64,AAA', denoise: 0.5 })
+  })
+})
+
+describe('buildJobRequest: unbranded', () => {
+  it('appends the plain-uniform wording to a plain job', () => {
+    const { request } = buildJobRequest(job({ prompt: 'a quarterback mid-throw, photoreal.', unbranded: true }), caps())
+    expect(request.prompt).toBe(`a quarterback mid-throw, photoreal, ${UNBRANDED_PROMPT_SUFFIX}`)
+  })
+
+  it('appends it to a gameAsset job subject too', () => {
+    const { request } = buildJobRequest(
+      job({ prompt: 'a linebacker', unbranded: true, gameAsset: { assetType: 'character-sprite', style: 'pixel-16bit' } }),
+      caps()
+    )
+    expect(request.prompt).toContain('no league shield')
+  })
+
+  it('leaves the prompt alone when unbranded is off', () => {
+    expect(buildJobRequest(job(), caps()).request.prompt).toBe('a red fox')
   })
 })

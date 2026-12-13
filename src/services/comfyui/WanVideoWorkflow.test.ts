@@ -5,6 +5,7 @@ import {
   WAN_I2V_SAVE_NODE_ID,
   createWanT2VWorkflow,
   createWanI2VWorkflow,
+  WAN_DEFAULT_CLIP_VISION,
 } from './WanVideoWorkflow'
 
 describe('createWanT2VWorkflow', () => {
@@ -162,37 +163,54 @@ describe('createWanT2VWorkflow', () => {
 })
 
 describe('createWanI2VWorkflow', () => {
-  it('adds a CLIP-vision encoder and loads the init image', () => {
+  it('loads CLIP vision and the init image, and encodes the image with its own node', () => {
     const wf = createWanI2VWorkflow('move', 'bad', { seed: 3, initImageFilename: 'start.png' }, 'c')
-    expect(wf.prompt['6'].class_type).toBe(WAN_NODES.clipVisionLoader)
+    expect(wf.prompt['6']).toEqual({ class_type: 'CLIPVisionLoader', inputs: { clip_name: WAN_DEFAULT_CLIP_VISION } })
     expect(wf.prompt['7'].class_type).toBe('LoadImage')
     expect(wf.prompt['7'].inputs.image).toBe('start.png')
-    expect(wf.prompt['8'].class_type).toBe(WAN_NODES.i2vEncode)
+    expect(wf.prompt['12'].class_type).toBe(WAN_NODES.clipVisionEncode)
+    expect(wf.prompt['12'].inputs).toMatchObject({ clip_vision: ['6', 0], image_1: ['7', 0] })
     expect(wf.prompt[WAN_I2V_SAVE_NODE_ID].class_type).toBe(WAN_NODES.videoOutput)
   })
 
-  it('plugs a single-LoRA stack into the model loader, leaving encode/sampler model refs untouched', () => {
+  it('wires WanVideoImageToVideoEncode the way the current wrapper expects (no model, clip_vision or image input)', () => {
+    const wf = createWanI2VWorkflow('move', 'bad', { seed: 3, initImageFilename: 'start.png', numFrames: 49 }, 'c')
+    const encode = wf.prompt['8']
+    expect(encode.class_type).toBe(WAN_NODES.i2vEncode)
+    expect(encode.inputs).not.toHaveProperty('model')
+    expect(encode.inputs).not.toHaveProperty('clip_vision')
+    expect(encode.inputs).not.toHaveProperty('image')
+    expect(encode.inputs).toMatchObject({ vae: ['5', 0], clip_embeds: ['12', 0], start_image: ['7', 0], num_frames: 49, fun_or_fl2v_model: false })
+    expect(wf.prompt['9'].inputs.image_embeds).toEqual(['8', 0])
+  })
+
+  it('tiles the VAE encode as well as the decode when VAE tiling is on', () => {
+    const wf = createWanI2VWorkflow('move', 'bad', { seed: 3, initImageFilename: 'start.png', enableVaeTiling: true }, 'c')
+    expect(wf.prompt['8'].inputs.tiled_vae).toBe(true)
+    expect(wf.prompt['10'].inputs.enable_vae_tiling).toBe(true)
+  })
+
+  it('plugs a single-LoRA stack into the model loader, leaving the sampler model ref untouched', () => {
     const wf = createWanI2VWorkflow('move', 'bad', {
       seed: 3,
       initImageFilename: 'start.png',
       loras: [{ name: 'orbit.safetensors', strength: 0.7 }],
     }, 'c')
-    expect(wf.prompt['12'].class_type).toBe(WAN_NODES.loraSelect)
-    expect(wf.prompt['12'].inputs).toEqual({ lora: 'orbit.safetensors', strength: 0.7 })
-    expect(wf.prompt['4'].inputs.lora).toEqual(['12', 0])
-    expect(wf.prompt['8'].inputs.model).toEqual(['4', 0])
+    expect(wf.prompt['13'].class_type).toBe(WAN_NODES.loraSelect)
+    expect(wf.prompt['13'].inputs).toEqual({ lora: 'orbit.safetensors', strength: 0.7 })
+    expect(wf.prompt['4'].inputs.lora).toEqual(['13', 0])
     expect(wf.prompt['9'].inputs.model).toEqual(['4', 0])
   })
 
-  it('patches only the sampler with camera control, leaving the i2v image encode step untouched', () => {
+  it('patches only the sampler with camera control', () => {
     const wf = createWanI2VWorkflow('move', 'bad', {
       seed: 3,
       initImageFilename: 'start.png',
       cameraMoves: ['orbit-left'],
     }, 'c')
-    expect(wf.prompt['12'].class_type).toBe('WanVideoATITracks')
-    expect(wf.prompt['8'].inputs.model).toEqual(['4', 0])
-    expect(wf.prompt['9'].inputs.model).toEqual(['12', 0])
+    expect(wf.prompt['13'].class_type).toBe('WanVideoATITracks')
+    expect(wf.prompt['8'].inputs).not.toHaveProperty('model')
+    expect(wf.prompt['9'].inputs.model).toEqual(['13', 0])
   })
 })
 

@@ -22,6 +22,7 @@ import type { StudioGenerateRequest } from './shared/studio';
 import { localFileRoots, resolveAllowedPath, resolveLocalFileRequest } from './services/files/localFileProtocol';
 import { ensureJobFolders, jobPaths, JobQueue } from './services/jobs/JobQueue';
 import { JobBridge } from './services/jobs/jobBridge';
+import { runVideoJob } from './services/jobs/videoJob';
 import { ComfyHealthMonitor } from './services/comfyui/ComfyHealthMonitor';
 
 /** Folders whose files may be handed to the renderer (local-file: and gallery:get-image-data). */
@@ -158,11 +159,15 @@ export function getJobQueue(): JobQueue {
   if (!jobQueue) {
     const paths = jobPaths(app.getPath('documents'));
     const images = path.join(app.getPath('userData'), 'images');
+    const videos = path.join(app.getPath('userData'), 'videos');
     jobQueue = new JobQueue({
       paths,
       initImageRoots: [paths.root, images],
       galleryRoots: [images],
       run: (payload) => jobBridge.run(payload),
+      // Video jobs run here in the main process, through the Video tab's own path.
+      runVideo: (job, initImageDataUrl) => runVideoJob(videoGenerationService, job, initImageDataUrl),
+      videoRoots: [videos],
       isComfyConnected: async () => (await getComfyHealth().checkNow()).connected,
       // An image that finished just before ComfyUI restarted never reached the gallery; the job
       // folder reads it back from ComfyUI (JobQueue passes only loopback /view URLs).

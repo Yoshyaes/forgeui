@@ -2,7 +2,8 @@
  * Job folder: watches Documents\ForgeUI\jobs\inbox\ and runs one job at a time.
  *
  *   inbox\<anything>.json   a job (see jobs\README.md); every other file is ignored
- *   done\<id>\              <outName or id>_<n>.png, result.json and the job file
+ *   done\<id>\              <outName or id>_<n>.png (or .mp4 + _poster.png for a video job),
+ *                           result.json and the job file
  *   failed\<id>.json        the job as written, plus an "error" field
  *
  * The queue only decides what runs and where files go. The generation itself is done by
@@ -19,12 +20,15 @@ import { resolveAllowedPath } from '../files/localFileProtocol'
 import { fallbackJobName, isSafeJobName, validateJob } from './jobSchema'
 import { buildJobReadme, JOB_README_MARKER } from './jobReadme'
 import {
+  isVideoJob,
   JOB_MAX_FILE_BYTES,
   type JobFolderStatus,
   type JobOutputImage,
   type JobRunOutcome,
   type JobRunPayload,
   type JobSpec,
+  type VideoJobOutcome,
+  type VideoJobSpec,
 } from '../../shared/jobs'
 
 export interface JobPaths {
@@ -80,6 +84,13 @@ export interface JobQueueOptions {
   /** Where the gallery caches images; output files are only copied from here. */
   galleryRoots: string[]
   run: (payload: Omit<JobRunPayload, 'requestId'>) => Promise<JobRunOutcome>
+  /**
+   * Runs a `"kind": "video"` job in the main process (VideoGenerationService), through the same
+   * one-at-a-time queue. Without it, video jobs fail with a clear message.
+   */
+  runVideo?: (job: VideoJobSpec, initImageDataUrl: string | undefined) => Promise<VideoJobOutcome>
+  /** Where the video gallery caches files; video outputs are only copied from here. */
+  videoRoots?: string[]
   isComfyConnected: () => Promise<boolean>
   onStatus?: (status: JobFolderStatus) => void
   /** A job file must be this old before it is read, so a half-written file is not picked up. */
@@ -129,7 +140,7 @@ export function mergeAttempts(first: Extract<JobRunOutcome, { ok: true }>, secon
 }
 
 export class JobQueue {
-  private readonly o: Required<Omit<JobQueueOptions, 'onStatus'>> & Pick<JobQueueOptions, 'onStatus'>
+  private readonly o: Required<Omit<JobQueueOptions, 'onStatus' | 'runVideo'>> & Pick<JobQueueOptions, 'onStatus' | 'runVideo'>
   private watching = false
   private draining: Promise<void> | null = null
   private followUp: Promise<void> | null = null
@@ -154,6 +165,7 @@ export class JobQueue {
       now: () => Date.now(),
       log: console,
       fetchImage: async () => null,
+      videoRoots: [],
       ...options,
     }
   }
@@ -344,6 +356,18 @@ export class JobQueue {
 
     this.currentFile = entry.name
     this.refreshQueued()
+    if (isVideoJob(job)) {
+      try {
+        await this.processVideo(entry, parsed, text, job, initImageDataUrl)
+      } finally {
+        this.currentFile = null
+        this.running = null
+        this.waitingForComfy = false
+        this.emit()
+        this.refreshQueued()
+      }
+      return
+    }
     try {
       const outcome = await this.runWithRetry(job, initImageDataUrl)
       if (outcome === 'stopped') return // Watching was turned off while waiting; the job stays in the inbox.
@@ -360,6 +384,117 @@ export class JobQueue {
       this.emit()
       this.refreshQueued()
     }
+  }
+
+  /**
+   * A video job. It goes through the same one-at-a-time queue as images. Unlike an image job it
+   * is not run again after ComfyUI restarted mid-run: a Wan run that crashed ComfyUI would most
+   * likely crash it again and take everyone else's queued work with it. It is run again once
+   * only when ComfyUI could not be reached before the video started.
+   */
+  private async processVideo(entry: InboxEntry, parsed: unknown, text: string, job: VideoJobSpec, initImageDataUrl: string | undefined): Promise<void> {
+    if (!this.o.runVideo) {
+      this.fail(entry, parsed, text, 'This ForgeUI cannot run video jobs.', job.id)
+      return
+    }
+    const startedAt = this.o.now()
+    if (!(await this.waitForComfy(Infinity))) return // Watching was turned off; the job stays in the inbox.
+
+    let attempt = 1
+    const runOnce = async (): Promise<VideoJobOutcome> => {
+      this.running = { id: job.id, attempt, startedAt: this.o.now() }
+      this.emit()
+      try {
+        return await this.o.runVideo!(job, initImageDataUrl)
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
+    let result = await runOnce()
+    if (!result.ok && result.errorCode === 'comfy-offline') {
+      this.o.log.warn(`[jobs] ${job.id}: ComfyUI could not be reached before the video started (${result.error}); trying again once it is back.`)
+      const back = await this.waitForComfy(this.o.reconnectTimeoutMs)
+      if (!back && !this.watching) return
+      if (back) {
+        attempt++
+        result = await runOnce()
+      }
+    }
+
+    if (!result.ok) {
+      this.fail(entry, parsed, text, result.error, job.id, attempt, result.errorCode)
+      return
+    }
+    this.finishVideo(entry, job, result, attempt, startedAt)
+  }
+
+  private finishVideo(entry: InboxEntry, job: VideoJobSpec, result: Extract<VideoJobOutcome, { ok: true }>, attempts: number, startedAt: number): void {
+    const dir = path.join(this.o.paths.done, job.id)
+    try {
+      fs.mkdirSync(dir) // Not recursive: an existing folder is never written into.
+    } catch (err) {
+      this.fail(entry, null, null, `Could not create jobs\\done\\${job.id}: ${err instanceof Error ? err.message : String(err)}`, job.id, attempts)
+      return
+    }
+
+    const base = job.outName ?? job.id
+    const files: string[] = []
+    const warnings = [...result.warnings]
+
+    const copyIn = (source: string, name: string, what: string): boolean => {
+      const allowed = resolveAllowedPath(source, this.o.videoRoots)
+      if ('error' in allowed) {
+        warnings.push(`The ${what} was not copied: it is not in ForgeUI's video folder.`)
+        return false
+      }
+      try {
+        fs.copyFileSync(allowed.path, path.join(dir, name), fs.constants.COPYFILE_EXCL)
+        files.push(name)
+        return true
+      } catch (err) {
+        warnings.push(`The ${what} was not copied: ${err instanceof Error ? err.message : String(err)}`)
+        return false
+      }
+    }
+
+    const videoName = `${base}.mp4`
+    const videoOk = copyIn(result.videoPath, videoName, 'video')
+    if (result.posterPath) copyIn(result.posterPath, `${base}_poster.png`, 'poster image')
+    else warnings.push('No poster image: ffmpeg could not read the first frame (is ffmpeg on PATH?).')
+
+    const report = {
+      id: job.id,
+      kind: 'video',
+      status: videoOk ? 'done' : 'failed',
+      model: result.model,
+      prompt: result.prompt,
+      ...(result.negativePrompt ? { negativePrompt: result.negativePrompt } : {}),
+      seed: result.seed ?? null,
+      size: { width: result.width, height: result.height },
+      frames: result.frames,
+      fps: result.fps,
+      steps: result.steps,
+      seconds: Math.round((result.frames / result.fps) * 100) / 100,
+      durationMs: result.durationMs,
+      totalMs: this.o.now() - startedAt,
+      attempts,
+      galleryId: result.galleryId,
+      files,
+      warnings,
+      finishedAt: new Date(this.o.now()).toISOString(),
+      job,
+    }
+    fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify(report, null, 2))
+
+    if (!videoOk) {
+      this.fail(entry, null, null, `The video was generated but could not be written to jobs\\done\\${job.id}. ${warnings.join(' ')}`, job.id, attempts)
+      return
+    }
+    const jobFileName = entry.name.toLowerCase() === 'result.json' ? 'job.json' : entry.name
+    this.moveOut(entry, path.join(dir, jobFileName))
+    this.last = { id: job.id, ok: true, at: this.o.now() }
+    this.o.log.log(`[jobs] ${job.id}: done, ${videoName} in ${dir}`)
   }
 
   private readInitImage(requested: string): { dataUrl: string } | { error: string } {

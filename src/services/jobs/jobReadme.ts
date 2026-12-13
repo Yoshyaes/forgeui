@@ -6,8 +6,9 @@
  */
 import { GAME_ASSET_TYPES } from '../../renderer/lib/gameassets/assetTypes'
 import { GAME_ART_STYLES } from '../../renderer/lib/gameassets/styles'
-import { JOB_DEFAULT_DENOISE, JOB_MAX_PROMPT_CHARS } from '../../shared/jobs'
-import { JOB_ASPECT_RATIOS, JOB_MODELS, JOB_QUALITIES } from './jobSchema'
+import { JOB_DEFAULT_DENOISE, JOB_MAX_PROMPT_CHARS, UNBRANDED_PROMPT_SUFFIX } from '../../shared/jobs'
+import { JOB_ASPECT_RATIOS, JOB_MODELS, JOB_QUALITIES, VIDEO_JOB_LIMITS, VIDEO_JOB_MODELS } from './jobSchema'
+import { VIDEO_JOB_DEFAULT_NEGATIVE } from './videoJob'
 import type { JobPaths } from './JobQueue'
 
 /** First line of a README that ForgeUI may refresh. Remove it to keep your own edits. */
@@ -44,6 +45,27 @@ export function buildJobReadme(paths: JobPaths): string {
     denoise: 0.5,
   }
 
+  const video = {
+    kind: 'video',
+    id: 'castle-dawn-clip',
+    model: 'wan-i2v',
+    prompt: 'slow push-in on the castle, mist drifting through the valley, banners moving in the wind',
+    initImagePath: 'done/castle-dawn-01/castle-dawn-01_1.png',
+    frames: 49,
+    seed: 7,
+  }
+  const uniform = {
+    id: 'qb-portrait-01',
+    prompt: 'photoreal portrait of an American football quarterback in a navy home jersey, stadium lights',
+    aspectRatio: '2:3',
+    count: 1,
+    quality: 'standard',
+    model: 'flux',
+    unbranded: true,
+  }
+  const wan = VIDEO_JOB_LIMITS.wan
+  const ltx = VIDEO_JOB_LIMITS.ltx
+
   return `${JOB_README_MARKER}
 # ForgeUI job folder
 
@@ -54,7 +76,7 @@ through the same path as the Generate panel, so results also appear in the panel
 | Folder | What goes there |
 |---|---|
 | \`${paths.inbox}\` | New jobs: \`<anything>.json\`. Other files are ignored. |
-| \`${paths.done}\\<id>\\\` | \`<outName or id>_1.png\`, \`_2.png\`..., \`result.json\` and the job file. |
+| \`${paths.done}\\<id>\\\` | \`<outName or id>_1.png\`, \`_2.png\`..., \`result.json\` and the job file. A video job writes \`<outName or id>.mp4\` and \`<outName or id>_poster.png\` instead of PNGs. |
 | \`${paths.failed}\\<id>.json\` | The job as you wrote it, plus an \`error\` field that says what went wrong. |
 
 Write the file under another name first (for example \`job.json.tmp\`) and rename it to \`.json\`
@@ -78,9 +100,22 @@ ${JSON.stringify(sprite, null, 2)}
 ${JSON.stringify(img2img, null, 2)}
 \`\`\`
 
+## Example: plain uniforms (no logos)
+
+\`\`\`json
+${JSON.stringify(uniform, null, 2)}
+\`\`\`
+
+## Example: a video from a finished image
+
+\`\`\`json
+${JSON.stringify(video, null, 2)}
+\`\`\`
+
 ## Fields
 
-Any key not listed here makes the job fail, so a typo never goes unnoticed.
+Any key not listed here makes the job fail, so a typo never goes unnoticed. These are the
+fields of an image job; a video job (\`"kind": "video"\`) has its own list, further down.
 
 | Key | Required | Value |
 |---|---|---|
@@ -96,6 +131,50 @@ Any key not listed here makes the job fail, so a typo never goes unnoticed.
 | \`denoise\` | no | With \`initImagePath\` only: 0.05 (stay close) to 1 (ignore the image). Default ${JOB_DEFAULT_DENOISE}. |
 | \`gameAsset\` | no | \`{ "assetType": ..., "style": ..., "removeBackground": true/false }\`. Builds the prompt the way the Game Asset Studio does and applies its clean-up (background removal, pixel grid, palette). \`removeBackground\` is optional; the style decides when it is left out. |
 | \`outName\` | no | Base name for the output files. Same rules as \`id\`. Default: the id. |
+| \`unbranded\` | no | \`true\` adds plain-uniform wording to the end of the prompt, for photoreal people in uniforms. FLUX ignores negative prompts, so "no logos" there does nothing; this asks for the plain version instead: "${UNBRANDED_PROMPT_SUFFIX}". |
+| \`kind\` | no | \`image\` (the default) or \`video\`. |
+
+## Video jobs
+
+A job with \`"kind": "video"\` makes a short MP4 with Wan 2.1 or LTX-Video. It waits in the same
+queue as image jobs and runs one at a time. Never post video graphs to ComfyUI yourself: a raw
+graph skips this queue and its checks, and a Wan run that runs out of memory takes ComfyUI down
+with everyone's queued work.
+
+Before a video starts, ForgeUI:
+
+- checks every node and input of the graph against the nodes installed in ComfyUI, and fails the
+  job with the node and input named if a custom node pack changed;
+- for Wan, waits until ComfyUI has nothing else running or queued (up to 30 min), then asks it
+  to unload what earlier jobs left in memory (\`POST /free\`, applied between prompts).
+
+| Key | Required | Value |
+|---|---|---|
+| \`kind\` | yes | \`video\` |
+| \`id\` | yes | As for images. |
+| \`model\` | yes | ${code(VIDEO_JOB_MODELS)}. \`wan-i2v\` animates \`initImagePath\`; \`wan-t2v\` works from the prompt alone; \`ltx\` does either. |
+| \`prompt\` | yes | What happens in the clip (motion, camera), up to ${JOB_MAX_PROMPT_CHARS} characters. |
+| \`negativePrompt\` | no | Default: "${VIDEO_JOB_DEFAULT_NEGATIVE}". |
+| \`initImagePath\` | for \`wan-i2v\` | Same rules as for images. Not allowed with \`wan-t2v\`. |
+| \`width\`, \`height\` | no | Multiples of 16, 256 to ${wan.maxSide}. Default ${wan.width}x${wan.height} (Wan), ${ltx.width}x${ltx.height} (LTX). Wan 480P is trained at 832x480. |
+| \`frames\` | no | Wan: ${wan.minFrames} to ${wan.maxFrames}, 4n+1 (17, 33, 49, 65, 81); default ${wan.frames}. LTX: ${ltx.minFrames} to ${ltx.maxFrames}, 8n+1; default ${ltx.frames}. |
+| \`fps\` | no | 8 to 30. Default ${wan.fps} (Wan), ${ltx.fps} (LTX). |
+| \`steps\` | no | Wan 4 to ${wan.maxSteps}, default ${wan.steps}. LTX 4 to ${ltx.maxSteps}, default ${ltx.steps}. |
+| \`seed\` | no | A whole number. Omit for a random seed. |
+| \`outName\` | no | Base name for the output files. Default: the id. |
+| \`unbranded\` | no | As for images. |
+
+Output in \`done\\<id>\\\`: \`<outName>.mp4\`, \`<outName>_poster.png\` (the first frame; needs ffmpeg
+on PATH) and \`result.json\` with \`kind\`, \`model\`, \`prompt\`, \`seed\`, \`size\`, \`frames\`, \`fps\`,
+\`steps\`, \`seconds\`, \`durationMs\`, \`galleryId\`, \`files\` and \`warnings\`.
+
+How long it takes on an RTX 4080 SUPER 16 GB: Wan 14B at 832x480 is about a minute per step at
+81 frames and noticeably less at 49, so a 25-step, 49-frame clip is roughly 15-20 minutes plus
+model loading. Wan always uses block swap 20 and tiled VAE on this machine, and does not move
+the model back to system RAM after sampling (that move crashed ComfyUI on 2026-12-13).
+
+If ComfyUI restarts or crashes during a video job, the job fails with that reason and is **not**
+run again automatically: a run that crashed ComfyUI would most likely crash it again.
 
 ## result.json
 
@@ -104,7 +183,7 @@ Any key not listed here makes the job fail, so a typo never goes unnoticed.
 
 ## When ComfyUI restarts
 
-If ComfyUI drops during a job, ForgeUI waits for it to come back and runs the job once more.
+If ComfyUI drops during an image job, ForgeUI waits for it to come back and runs the job once more.
 If that also fails, the job goes to \`failed\\\`. While ComfyUI is offline, jobs wait in the inbox.
 
 ## gameAsset.assetType ids

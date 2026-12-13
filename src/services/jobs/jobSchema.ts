@@ -12,12 +12,16 @@ import {
   JOB_DEFAULT_DENOISE,
   JOB_ID_PATTERN,
   JOB_MAX_PROMPT_CHARS,
+  type AnyJobSpec,
   type JobGameAsset,
   type JobSpec,
+  type VideoJobModel,
+  type VideoJobSpec,
 } from '../../shared/jobs'
 import type { StudioModelFamily, StudioQuality } from '../../shared/studio'
 
 export const JOB_KEYS = [
+  'kind',
   'id',
   'prompt',
   'negativePrompt',
@@ -30,7 +34,38 @@ export const JOB_KEYS = [
   'denoise',
   'gameAsset',
   'outName',
+  'unbranded',
 ] as const
+
+/** Keys a `"kind": "video"` job may have. */
+export const VIDEO_JOB_KEYS = [
+  'kind',
+  'id',
+  'model',
+  'prompt',
+  'negativePrompt',
+  'initImagePath',
+  'width',
+  'height',
+  'frames',
+  'fps',
+  'steps',
+  'seed',
+  'outName',
+  'unbranded',
+] as const
+
+export const VIDEO_JOB_MODELS: readonly VideoJobModel[] = ['wan-i2v', 'wan-t2v', 'ltx']
+
+/**
+ * Defaults and limits per video model. Wan's are the safe settings for a 16 GB GPU with 32 GB
+ * of RAM (see WAN_SAFE_DEFAULTS in VideoGenerationService.ts): 49 frames unless asked, 81 at most.
+ * Wan frame counts are 4n+1 and LTX's 8n+1 (the models' latent time steps).
+ */
+export const VIDEO_JOB_LIMITS = {
+  wan: { width: 832, height: 480, frames: 49, fps: 16, steps: 25, maxFrames: 81, minFrames: 17, frameStep: 4, maxSide: 1280, maxSteps: 40 },
+  ltx: { width: 768, height: 512, frames: 97, fps: 24, steps: 30, maxFrames: 161, minFrames: 9, frameStep: 8, maxSide: 1280, maxSteps: 50 },
+} as const
 
 export const GAME_ASSET_KEYS = ['assetType', 'style', 'removeBackground'] as const
 
@@ -42,7 +77,7 @@ export const JOB_ASPECT_RATIOS: readonly string[] = STUDIO_ASPECT_RATIOS.map(r =
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i
 const MAX_PATH_CHARS = 1024
 
-export type JobValidation = { ok: true; job: JobSpec } | { ok: false; errors: string[] }
+export type JobValidation = { ok: true; job: AnyJobSpec } | { ok: false; errors: string[] }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
@@ -56,12 +91,16 @@ const list = (values: readonly string[]) => values.map(v => `"${v}"`).join(', ')
 /** Checks a parsed job file. Returns every problem at once, so one round trip fixes them all. */
 export function validateJob(raw: unknown): JobValidation {
   if (!isPlainObject(raw)) return { ok: false, errors: ['The job must be a JSON object.'] }
+  if (raw.kind === 'video') return validateVideoJob(raw)
+  if (raw.kind !== undefined && raw.kind !== 'image') {
+    return { ok: false, errors: ['kind: "image" (the default) or "video".'] }
+  }
   const errors: string[] = []
 
   const unknown = Object.keys(raw).filter(k => !(JOB_KEYS as readonly string[]).includes(k))
   if (unknown.length) errors.push(`Unknown key${unknown.length > 1 ? 's' : ''}: ${list(unknown)}. Allowed keys: ${list(JOB_KEYS)}.`)
 
-  const { id, prompt, negativePrompt, aspectRatio, count, quality, model, seed, initImagePath, denoise, gameAsset, outName } = raw
+  const { id, prompt, negativePrompt, aspectRatio, count, quality, model, seed, initImagePath, denoise, gameAsset, outName, unbranded } = raw
 
   if (!isSafeJobName(id)) errors.push('id: required; 1-64 characters, letters, digits, "-" and "_", starting with a letter or digit.')
 
@@ -114,6 +153,8 @@ export function validateJob(raw: unknown): JobValidation {
     errors.push('outName: 1-64 characters, letters, digits, "-" and "_", starting with a letter or digit.')
   }
 
+  if (unbranded !== undefined && typeof unbranded !== 'boolean') errors.push('unbranded: must be true or false.')
+
   if (errors.length) return { ok: false, errors }
 
   const job: JobSpec = {
@@ -132,6 +173,88 @@ export function validateJob(raw: unknown): JobValidation {
   }
   if (asset) job.gameAsset = asset
   if (outName !== undefined) job.outName = outName as string
+  if (unbranded === true) job.unbranded = true
+  return { ok: true, job }
+}
+
+const isWholeIn = (value: unknown, min: number, max: number): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+
+/** A `"kind": "video"` job. Same rules as images: every problem at once, unknown keys fail. */
+function validateVideoJob(raw: Record<string, unknown>): JobValidation {
+  const errors: string[] = []
+  const unknown = Object.keys(raw).filter(k => !(VIDEO_JOB_KEYS as readonly string[]).includes(k))
+  if (unknown.length) {
+    errors.push(`Unknown key${unknown.length > 1 ? 's' : ''} for a video job: ${list(unknown)}. Allowed keys: ${list(VIDEO_JOB_KEYS)}.`)
+  }
+
+  const { id, model, prompt, negativePrompt, initImagePath, width, height, frames, fps, steps, seed, outName, unbranded } = raw
+
+  if (!isSafeJobName(id)) errors.push('id: required; 1-64 characters, letters, digits, "-" and "_", starting with a letter or digit.')
+
+  const modelOk = typeof model === 'string' && (VIDEO_JOB_MODELS as readonly string[]).includes(model)
+  if (!modelOk) errors.push(`model: required for a video job, one of ${list(VIDEO_JOB_MODELS)}.`)
+  const limits = model === 'ltx' ? VIDEO_JOB_LIMITS.ltx : VIDEO_JOB_LIMITS.wan
+
+  if (typeof prompt !== 'string' || !prompt.trim()) errors.push('prompt: required, a non-empty string.')
+  else if (prompt.length > JOB_MAX_PROMPT_CHARS) errors.push(`prompt: at most ${JOB_MAX_PROMPT_CHARS} characters.`)
+
+  if (negativePrompt !== undefined) {
+    if (typeof negativePrompt !== 'string') errors.push('negativePrompt: must be a string.')
+    else if (negativePrompt.length > JOB_MAX_PROMPT_CHARS) errors.push(`negativePrompt: at most ${JOB_MAX_PROMPT_CHARS} characters.`)
+  }
+
+  if (initImagePath !== undefined) {
+    if (typeof initImagePath !== 'string' || !initImagePath.trim()) errors.push('initImagePath: must be a non-empty string.')
+    else if (initImagePath.length > MAX_PATH_CHARS || initImagePath.includes('\0')) errors.push('initImagePath: not a usable path.')
+    else if (model === 'wan-t2v') errors.push('initImagePath: not used by wan-t2v; use "wan-i2v" to animate an image.')
+  } else if (model === 'wan-i2v') {
+    errors.push('initImagePath: required for wan-i2v (the image to animate).')
+  }
+
+  for (const [key, value] of [['width', width], ['height', height]] as const) {
+    if (value !== undefined && !(isWholeIn(value, 256, limits.maxSide) && value % 16 === 0)) {
+      errors.push(`${key}: a multiple of 16 from 256 to ${limits.maxSide}.`)
+    }
+  }
+
+  if (frames !== undefined) {
+    const ok = isWholeIn(frames, limits.minFrames, limits.maxFrames) && (frames - 1) % limits.frameStep === 0
+    if (!ok) {
+      const examples = model === 'ltx' ? '9, 17, ... 97, ... 161' : '17, 33, 49, 65, 81'
+      errors.push(`frames: ${limits.minFrames} to ${limits.maxFrames}, one more than a multiple of ${limits.frameStep} (${examples}).`)
+    }
+  }
+
+  if (fps !== undefined && !isWholeIn(fps, 8, 30)) errors.push('fps: a whole number from 8 to 30.')
+  if (steps !== undefined && !isWholeIn(steps, 4, limits.maxSteps)) errors.push(`steps: a whole number from 4 to ${limits.maxSteps}.`)
+
+  if (seed !== undefined && (typeof seed !== 'number' || !Number.isSafeInteger(seed) || seed < 0)) {
+    errors.push('seed: a whole number, 0 or more.')
+  }
+  if (outName !== undefined && !isSafeJobName(outName)) {
+    errors.push('outName: 1-64 characters, letters, digits, "-" and "_", starting with a letter or digit.')
+  }
+  if (unbranded !== undefined && typeof unbranded !== 'boolean') errors.push('unbranded: must be true or false.')
+
+  if (errors.length) return { ok: false, errors }
+
+  const job: VideoJobSpec = {
+    kind: 'video',
+    id: id as string,
+    model: model as VideoJobModel,
+    prompt: prompt as string,
+    width: (width as number | undefined) ?? limits.width,
+    height: (height as number | undefined) ?? limits.height,
+    frames: (frames as number | undefined) ?? limits.frames,
+    fps: (fps as number | undefined) ?? limits.fps,
+    steps: (steps as number | undefined) ?? limits.steps,
+  }
+  if (typeof negativePrompt === 'string' && negativePrompt.trim()) job.negativePrompt = negativePrompt
+  if (initImagePath !== undefined) job.initImagePath = initImagePath as string
+  if (seed !== undefined) job.seed = seed as number
+  if (outName !== undefined) job.outName = outName as string
+  if (unbranded === true) job.unbranded = true
   return { ok: true, job }
 }
 

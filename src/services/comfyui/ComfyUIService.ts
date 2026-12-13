@@ -4119,6 +4119,73 @@ class ComfyUIService {
   }
 
   /**
+   * Queue any workflow and say why when ComfyUI refuses it (the validation error, naming
+   * the node), instead of returning null.
+   */
+  async queueWorkflow(workflow: ComfyUIWorkflow): Promise<{ promptId: string } | { error: string }> {
+    try {
+      await this.connectWebSocket()
+    } catch {
+      // Progress messages are optional; history polling still finds the result.
+    }
+    try {
+      const response = await fetch(`${this.baseUrl}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: workflow.prompt, client_id: workflow.client_id ?? this.clientId }),
+      })
+      const text = await response.text()
+      let body: any = null
+      try {
+        body = JSON.parse(text)
+      } catch {
+        body = text
+      }
+      if (!response.ok || !body?.prompt_id) {
+        return { error: describeComfyValidationError(body, `ComfyUI rejected the workflow (HTTP ${response.status}).`) }
+      }
+      return { promptId: body.prompt_id }
+    } catch (error) {
+      return { error: `Could not reach ComfyUI at ${this.baseUrl}: ${error instanceof Error ? error.message : String(error)}` }
+    }
+  }
+
+  /**
+   * Ask ComfyUI to unload its models and drop its node cache (POST /free). ComfyUI applies
+   * this between prompts, never in the middle of one, so it is safe while other work runs.
+   */
+  async freeMemory(): Promise<boolean> {
+    try {
+      const response = await fetch(`${this.baseUrl}/free`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unload_models: true, free_memory: true }),
+        signal: AbortSignal.timeout(5000),
+      })
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
+  /** How many prompts ComfyUI is running and holding, or null when it does not answer. */
+  async getQueueCounts(): Promise<{ running: number; pending: number } | null> {
+    const queue = await this.fetchJsonState(`${this.baseUrl}/queue`, 5000)
+    if (queue.state !== 'ok') return null
+    return {
+      running: Array.isArray(queue.data?.queue_running) ? queue.data.queue_running.length : 0,
+      pending: Array.isArray(queue.data?.queue_pending) ? queue.data.queue_pending.length : 0,
+    }
+  }
+
+  /** Free system RAM as ComfyUI sees it (bytes), or null. */
+  async getFreeRam(): Promise<number | null> {
+    const stats = await this.fetchJsonState(`${this.baseUrl}/system_stats`, 5000)
+    const free = stats.state === 'ok' ? stats.data?.system?.ram_free : undefined
+    return typeof free === 'number' ? free : null
+  }
+
+  /**
    * Wait for a queued prompt and return every image its save node produced, or the real error.
    *
    * ComfyUI keeps its queue in memory, so a restart loses the prompt. That shows up as:
@@ -4134,6 +4201,31 @@ class ComfyUIService {
     timeoutMs: number,
     pollMs: number = this.studioPollMs
   ): Promise<{ images: Array<{ filename: string; subfolder?: string; type?: string }> } | { error: string; restarted?: boolean }> {
+    const outcome = await this.waitForPromptFiles(promptId, saveNodeId, timeoutMs, pollMs, 'images')
+    return 'files' in outcome ? { images: outcome.files } : outcome
+  }
+
+  /**
+   * Wait for a queued video prompt (VHS_VideoCombine output), with the same ComfyUI-restart
+   * detection as images: a crash or restart that loses the prompt ends with `restarted: true`
+   * and COMFY_RESTARTED_MESSAGE instead of polling until the timeout.
+   */
+  waitForVideoFiles(
+    promptId: string,
+    saveNodeId: string,
+    timeoutMs: number,
+    pollMs: number = 2000
+  ): Promise<{ files: Array<{ filename: string; subfolder?: string; type?: string }> } | { error: string; restarted?: boolean }> {
+    return this.waitForPromptFiles(promptId, saveNodeId, timeoutMs, pollMs, 'video')
+  }
+
+  private async waitForPromptFiles(
+    promptId: string,
+    saveNodeId: string,
+    timeoutMs: number,
+    pollMs: number,
+    kind: 'images' | 'video'
+  ): Promise<{ files: Array<{ filename: string; subfolder?: string; type?: string }> } | { error: string; restarted?: boolean }> {
     const startedAt = Date.now()
     const dropsAtStart = this.wsDrops
     let missing = 0
@@ -4181,13 +4273,13 @@ class ComfyUIService {
           this.promptErrors.delete(promptId)
           return { error: interrupted && !failure ? 'Generation was cancelled.' : describeComfyError(failure ?? wsError) }
         }
-        const images = entry.outputs?.[saveNodeId]?.images
-        if (Array.isArray(images) && images.length > 0) {
+        const files = kind === 'images' ? entry.outputs?.[saveNodeId]?.images : findVideoFiles(entry.outputs, saveNodeId)
+        if (Array.isArray(files) && files.length > 0) {
           this.promptErrors.delete(promptId)
-          return { images }
+          return { files }
         }
         if (entry.status?.completed || entry.status?.status_str === 'success') {
-          return { error: 'ComfyUI finished the workflow but produced no image.' }
+          return { error: `ComfyUI finished the workflow but produced no ${kind === 'images' ? 'image' : 'video'}.` }
         }
         continue
       }
@@ -4407,6 +4499,28 @@ class ComfyUIService {
       return fail(error instanceof Error ? error.message : String(error))
     }
   }
+}
+
+/**
+ * The video file(s) a prompt wrote: VHS_VideoCombine reports them under `gifs` whatever the
+ * format (`videos` on some versions). Looks at the save node first, then any output node.
+ */
+export function findVideoFiles(
+  outputs: Record<string, any> | undefined,
+  saveNodeId: string
+): Array<{ filename: string; subfolder?: string; type?: string }> | null {
+  if (!outputs) return null
+  const pick = (o: any) => {
+    const list = Array.isArray(o?.gifs) && o.gifs.length ? o.gifs : Array.isArray(o?.videos) && o.videos.length ? o.videos : null
+    return list ? list.filter((f: any) => f && typeof f.filename === 'string' && /\.(mp4|webm|mov|mkv)$/i.test(f.filename)) : null
+  }
+  const own = pick(outputs[saveNodeId])
+  if (own?.length) return own
+  for (const output of Object.values(outputs)) {
+    const found = pick(output)
+    if (found?.length) return found
+  }
+  return null
 }
 
 export const comfyuiService = new ComfyUIService()

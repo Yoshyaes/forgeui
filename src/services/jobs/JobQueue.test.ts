@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ensureJobFolders, isComfyRestartError, isLocalComfyViewUrl, jobPaths, JobQueue, mergeAttempts, sniffImageType, type JobPaths } from './JobQueue'
 import { JOB_README_MARKER } from './jobReadme'
-import type { JobFolderStatus, JobRunOutcome, JobRunPayload } from '../../shared/jobs'
+import type { JobFolderStatus, JobRunOutcome, JobRunPayload, VideoJobOutcome, VideoJobSpec } from '../../shared/jobs'
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
@@ -610,5 +610,159 @@ describe('helpers', () => {
     expect(sniffImageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe('image/jpeg')
     expect(sniffImageType(Buffer.from('RIFF....WEBPVP8 ', 'ascii'))).toBe('image/webp')
     expect(sniffImageType(Buffer.from('<svg/>'))).toBeNull()
+  })
+})
+
+describe('video jobs', () => {
+  let videos: string
+  let runVideo: ReturnType<typeof vi.fn<(job: VideoJobSpec, init: string | undefined) => Promise<VideoJobOutcome>>>
+  const videoJob = (over: Record<string, unknown> = {}) => ({
+    kind: 'video',
+    id: 'clip-1',
+    model: 'wan-i2v',
+    prompt: 'slow push in',
+    initImagePath: path.join(images, 'still.png'),
+    ...over,
+  })
+  const videoOk = (over: Partial<Extract<VideoJobOutcome, { ok: true }>> = {}): VideoJobOutcome => {
+    const videoPath = path.join(videos, 'v1.mp4')
+    const posterPath = path.join(videos, 'v1_thumb.png')
+    fs.writeFileSync(videoPath, 'MP4DATA')
+    fs.writeFileSync(posterPath, PNG)
+    return {
+      ok: true,
+      videoPath,
+      posterPath,
+      prompt: 'slow push in',
+      negativePrompt: 'blurry',
+      model: 'wan-i2v',
+      seed: 7,
+      width: 832,
+      height: 480,
+      frames: 49,
+      fps: 16,
+      steps: 25,
+      galleryId: 'v1',
+      warnings: [],
+      durationMs: 900_000,
+      ...over,
+    }
+  }
+
+  beforeEach(() => {
+    videos = path.join(tmp, 'userData', 'videos')
+    fs.mkdirSync(videos, { recursive: true })
+    fs.writeFileSync(path.join(images, 'still.png'), PNG)
+    runVideo = vi.fn(async () => videoOk())
+    queue.dispose()
+    queue = makeQueue({ runVideo, videoRoots: [videos] })
+    queue.setWatching(true)
+  })
+
+  it('runs a video job through runVideo (not the image runner) with the init image and defaults', async () => {
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(run).not.toHaveBeenCalled()
+    expect(runVideo).toHaveBeenCalledTimes(1)
+    const [spec, init] = runVideo.mock.calls[0]
+    expect(spec).toMatchObject({ kind: 'video', model: 'wan-i2v', width: 832, height: 480, frames: 49, fps: 16, steps: 25 })
+    expect(init).toMatch(/^data:image\/png;base64,/)
+  })
+
+  it('writes the MP4, the poster PNG, result.json and the job file into done\\<id>\\', async () => {
+    writeJob('clip.json', videoJob({ outName: 'menu-loop' }))
+    await queue.drain()
+    const dir = path.join(paths.done, 'clip-1')
+    expect(fs.readdirSync(dir).sort()).toEqual(['clip.json', 'menu-loop.mp4', 'menu-loop_poster.png', 'result.json'])
+    expect(fs.readFileSync(path.join(dir, 'menu-loop.mp4'), 'utf8')).toBe('MP4DATA')
+    const result = readJson(path.join(dir, 'result.json'))
+    expect(result).toMatchObject({
+      id: 'clip-1',
+      kind: 'video',
+      status: 'done',
+      model: 'wan-i2v',
+      seed: 7,
+      size: { width: 832, height: 480 },
+      frames: 49,
+      fps: 16,
+      seconds: 3.06,
+      attempts: 1,
+      galleryId: 'v1',
+      files: ['menu-loop.mp4', 'menu-loop_poster.png'],
+    })
+    expect(inbox()).toEqual([])
+  })
+
+  it('notes a missing poster instead of failing', async () => {
+    runVideo.mockImplementation(async () => videoOk({ posterPath: undefined }))
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    const result = readJson(path.join(paths.done, 'clip-1', 'result.json'))
+    expect(result.files).toEqual(['clip-1.mp4'])
+    expect(result.warnings.join(' ')).toMatch(/No poster image/)
+  })
+
+  it('does not copy a video from outside the video folder', async () => {
+    const stray = path.join(outside, 'x.mp4')
+    fs.writeFileSync(stray, 'x')
+    runVideo.mockImplementation(async () => videoOk({ videoPath: stray }))
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    const failed = readJson(path.join(paths.failed, 'clip-1.json'))
+    expect(failed.error).toMatch(/could not be written/)
+  })
+
+  it('fails unknown keys before anything runs', async () => {
+    writeJob('clip.json', videoJob({ blocks_to_swap: 30 }))
+    await queue.drain()
+    expect(runVideo).not.toHaveBeenCalled()
+    expect(readJson(path.join(paths.failed, 'clip-1.json')).error).toMatch(/Unknown key for a video job: "blocks_to_swap"/)
+  })
+
+  it('does not run a video again after ComfyUI restarted mid-run, and says why', async () => {
+    runVideo.mockImplementation(async () => ({ ok: false, error: 'ComfyUI restarted during this job. It stopped while making this video.', errorCode: 'comfy-restarted' }))
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(runVideo).toHaveBeenCalledTimes(1)
+    const failed = readJson(path.join(paths.failed, 'clip-1.json'))
+    expect(failed).toMatchObject({ errorCode: 'comfy-restarted', attempts: 1 })
+    expect(failed.error).toMatch(/ComfyUI restarted during this job/)
+    expect(inbox()).toEqual([])
+  })
+
+  it('tries once more when ComfyUI could not be reached before the video started', async () => {
+    runVideo
+      .mockImplementationOnce(async () => ({ ok: false, error: 'Could not reach ComfyUI', errorCode: 'comfy-offline' }))
+      .mockImplementationOnce(async () => videoOk())
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(runVideo).toHaveBeenCalledTimes(2)
+    expect(readJson(path.join(paths.done, 'clip-1', 'result.json')).attempts).toBe(2)
+  })
+
+  it('fails with a clear message when this ForgeUI has no video runner', async () => {
+    queue.dispose()
+    queue = makeQueue()
+    queue.setWatching(true)
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'clip-1.json')).error).toBe('This ForgeUI cannot run video jobs.')
+  })
+
+  it('runs image and video jobs one at a time, oldest first', async () => {
+    const order: string[] = []
+    run.mockImplementation(async () => {
+      order.push('image')
+      return ok()
+    })
+    runVideo.mockImplementation(async () => {
+      order.push('video')
+      return videoOk()
+    })
+    const t = Date.now() - 10_000
+    writeJob('a.json', videoJob(), t)
+    writeJob('b.json', job(), t + 1000)
+    await queue.drain()
+    expect(order).toEqual(['video', 'image'])
   })
 })

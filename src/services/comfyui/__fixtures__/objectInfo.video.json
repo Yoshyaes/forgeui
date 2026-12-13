@@ -1,0 +1,1089 @@
+{
+ "CLIPLoader": {
+  "input": {
+   "required": {
+    "clip_name": [
+     []
+    ],
+    "type": [
+     []
+    ]
+   },
+   "optional": {
+    "device": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "CLIP"
+  ]
+ },
+ "CLIPTextEncode": {
+  "input": {
+   "required": {
+    "text": [
+     "STRING"
+    ],
+    "clip": [
+     "CLIP"
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING"
+  ]
+ },
+ "CLIPVisionLoader": {
+  "input": {
+   "required": {
+    "clip_name": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "CLIP_VISION"
+  ]
+ },
+ "CheckpointLoaderSimple": {
+  "input": {
+   "required": {
+    "ckpt_name": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "MODEL",
+   "CLIP",
+   "VAE"
+  ]
+ },
+ "EmptyLTXVLatentVideo": {
+  "input": {
+   "required": {
+    "width": [
+     "INT"
+    ],
+    "height": [
+     "INT"
+    ],
+    "length": [
+     "INT"
+    ],
+    "batch_size": [
+     "INT"
+    ]
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "ImageScaleBy": {
+  "input": {
+   "required": {
+    "image": [
+     "IMAGE"
+    ],
+    "upscale_method": [
+     []
+    ],
+    "scale_by": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "ImageUpscaleWithModel": {
+  "input": {
+   "required": {
+    "upscale_model": [
+     "UPSCALE_MODEL"
+    ],
+    "image": [
+     "IMAGE"
+    ]
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "KSampler": {
+  "input": {
+   "required": {
+    "model": [
+     "MODEL"
+    ],
+    "seed": [
+     "INT"
+    ],
+    "steps": [
+     "INT"
+    ],
+    "cfg": [
+     "FLOAT"
+    ],
+    "sampler_name": [
+     []
+    ],
+    "scheduler": [
+     []
+    ],
+    "positive": [
+     "CONDITIONING"
+    ],
+    "negative": [
+     "CONDITIONING"
+    ],
+    "latent_image": [
+     "LATENT"
+    ],
+    "denoise": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "LTXVAddGuide": {
+  "input": {
+   "required": {
+    "positive": [
+     "CONDITIONING"
+    ],
+    "negative": [
+     "CONDITIONING"
+    ],
+    "vae": [
+     "VAE"
+    ],
+    "latent": [
+     "LATENT"
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "frame_idx": [
+     "INT"
+    ],
+    "strength": [
+     "FLOAT"
+    ]
+   },
+   "optional": {
+    "attention_mask": [
+     "MASK"
+    ],
+    "iclora_parameters": [
+     "IC_LORA_PARAMETERS"
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "LTXVConditioning": {
+  "input": {
+   "required": {
+    "positive": [
+     "CONDITIONING"
+    ],
+    "negative": [
+     "CONDITIONING"
+    ],
+    "frame_rate": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING"
+  ]
+ },
+ "LTXVImgToVideo": {
+  "input": {
+   "required": {
+    "positive": [
+     "CONDITIONING"
+    ],
+    "negative": [
+     "CONDITIONING"
+    ],
+    "vae": [
+     "VAE"
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "width": [
+     "INT"
+    ],
+    "height": [
+     "INT"
+    ],
+    "length": [
+     "INT"
+    ],
+    "batch_size": [
+     "INT"
+    ],
+    "strength": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "LoadImage": {
+  "input": {
+   "required": {
+    "image": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "IMAGE",
+   "MASK"
+  ]
+ },
+ "LoadWanVideoT5TextEncoder": {
+  "input": {
+   "required": {
+    "model_name": [
+     []
+    ],
+    "precision": [
+     []
+    ]
+   },
+   "optional": {
+    "load_device": [
+     []
+    ],
+    "quantization": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "WANTEXTENCODER"
+  ]
+ },
+ "LoraLoaderModelOnly": {
+  "input": {
+   "required": {
+    "model": [
+     "MODEL"
+    ],
+    "lora_name": [
+     []
+    ],
+    "strength_model": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "ModelSamplingLTXV": {
+  "input": {
+   "required": {
+    "model": [
+     "MODEL"
+    ],
+    "max_shift": [
+     "FLOAT"
+    ],
+    "base_shift": [
+     "FLOAT"
+    ]
+   },
+   "optional": {
+    "latent": [
+     "LATENT"
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "OviMMAudioVAELoader": {
+  "input": {
+   "required": {
+    "vae": [
+     []
+    ],
+    "vocoder": [
+     []
+    ],
+    "precision": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "MMAUDIOVAE"
+  ]
+ },
+ "UpscaleModelLoader": {
+  "input": {
+   "required": {
+    "model_name": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "UPSCALE_MODEL"
+  ]
+ },
+ "VAEDecode": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "vae": [
+     "VAE"
+    ]
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "VAEDecodeTiled": {
+  "input": {
+   "required": {
+    "samples": [
+     "LATENT"
+    ],
+    "vae": [
+     "VAE"
+    ],
+    "tile_size": [
+     "INT"
+    ],
+    "overlap": [
+     "INT"
+    ],
+    "temporal_size": [
+     "INT"
+    ],
+    "temporal_overlap": [
+     "INT"
+    ]
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "VHS_BatchManager": {
+  "input": {
+   "required": {
+    "frames_per_batch": [
+     "INT"
+    ]
+   },
+   "hidden": {
+    "prompt": "HIDDEN",
+    "unique_id": "HIDDEN"
+   }
+  },
+  "output": [
+   "VHS_BatchManager"
+  ]
+ },
+ "VHS_LoadVideo": {
+  "input": {
+   "required": {
+    "video": [
+     []
+    ],
+    "force_rate": [
+     "FLOAT"
+    ],
+    "custom_width": [
+     "INT"
+    ],
+    "custom_height": [
+     "INT"
+    ],
+    "frame_load_cap": [
+     "INT"
+    ],
+    "skip_first_frames": [
+     "INT"
+    ],
+    "select_every_nth": [
+     "INT"
+    ]
+   },
+   "optional": {
+    "meta_batch": [
+     "VHS_BatchManager"
+    ],
+    "vae": [
+     "VAE"
+    ],
+    "format": [
+     []
+    ]
+   },
+   "hidden": {
+    "force_size": "HIDDEN",
+    "unique_id": "HIDDEN"
+   }
+  },
+  "output": [
+   "IMAGE",
+   "INT",
+   "AUDIO",
+   "VHS_VIDEOINFO"
+  ]
+ },
+ "VHS_VideoCombine": {
+  "input": {
+   "required": {
+    "images": [
+     "IMAGE"
+    ],
+    "frame_rate": [
+     "FLOAT"
+    ],
+    "loop_count": [
+     "INT"
+    ],
+    "filename_prefix": [
+     "STRING"
+    ],
+    "format": [
+     []
+    ],
+    "pingpong": [
+     "BOOLEAN"
+    ],
+    "save_output": [
+     "BOOLEAN"
+    ]
+   },
+   "optional": {
+    "audio": [
+     "AUDIO"
+    ],
+    "meta_batch": [
+     "VHS_BatchManager"
+    ],
+    "vae": [
+     "VAE"
+    ]
+   },
+   "hidden": {
+    "prompt": "HIDDEN",
+    "extra_pnginfo": "HIDDEN",
+    "unique_id": "HIDDEN"
+   }
+  },
+  "output": [
+   "VHS_FILENAMES"
+  ]
+ },
+ "WanVideoATITracks": {
+  "input": {
+   "required": {
+    "model": [
+     "WANVIDEOMODEL"
+    ],
+    "tracks": [
+     "STRING"
+    ],
+    "width": [
+     "INT"
+    ],
+    "height": [
+     "INT"
+    ],
+    "temperature": [
+     "FLOAT"
+    ],
+    "topk": [
+     "INT"
+    ],
+    "start_percent": [
+     "FLOAT"
+    ],
+    "end_percent": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "WANVIDEOMODEL"
+  ]
+ },
+ "WanVideoBlockSwap": {
+  "input": {
+   "required": {
+    "blocks_to_swap": [
+     "INT"
+    ],
+    "offload_img_emb": [
+     "BOOLEAN"
+    ],
+    "offload_txt_emb": [
+     "BOOLEAN"
+    ]
+   },
+   "optional": {
+    "use_non_blocking": [
+     "BOOLEAN"
+    ],
+    "vace_blocks_to_swap": [
+     "INT"
+    ],
+    "prefetch_blocks": [
+     "INT"
+    ],
+    "block_swap_debug": [
+     "BOOLEAN"
+    ]
+   }
+  },
+  "output": [
+   "BLOCKSWAPARGS"
+  ]
+ },
+ "WanVideoClipVisionEncode": {
+  "input": {
+   "required": {
+    "clip_vision": [
+     "CLIP_VISION"
+    ],
+    "image_1": [
+     "IMAGE"
+    ],
+    "strength_1": [
+     "FLOAT"
+    ],
+    "strength_2": [
+     "FLOAT"
+    ],
+    "crop": [
+     []
+    ],
+    "combine_embeds": [
+     []
+    ],
+    "force_offload": [
+     "BOOLEAN"
+    ]
+   },
+   "optional": {
+    "image_2": [
+     "IMAGE"
+    ],
+    "negative_image": [
+     "IMAGE"
+    ],
+    "tiles": [
+     "INT"
+    ],
+    "ratio": [
+     "FLOAT"
+    ]
+   }
+  },
+  "output": [
+   "WANVIDIMAGE_CLIPEMBEDS"
+  ]
+ },
+ "WanVideoDecode": {
+  "input": {
+   "required": {
+    "vae": [
+     "WANVAE"
+    ],
+    "samples": [
+     "LATENT"
+    ],
+    "enable_vae_tiling": [
+     "BOOLEAN"
+    ],
+    "tile_x": [
+     "INT"
+    ],
+    "tile_y": [
+     "INT"
+    ],
+    "tile_stride_x": [
+     "INT"
+    ],
+    "tile_stride_y": [
+     "INT"
+    ]
+   },
+   "optional": {
+    "normalization": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "WanVideoDecodeOviAudio": {
+  "input": {
+   "required": {
+    "mmaudio_vae": [
+     "MMAUDIOVAE"
+    ],
+    "samples": [
+     "LATENT"
+    ]
+   }
+  },
+  "output": [
+   "AUDIO"
+  ]
+ },
+ "WanVideoEmptyEmbeds": {
+  "input": {
+   "required": {
+    "width": [
+     "INT"
+    ],
+    "height": [
+     "INT"
+    ],
+    "num_frames": [
+     "INT"
+    ]
+   },
+   "optional": {
+    "control_embeds": [
+     "WANVIDIMAGE_EMBEDS"
+    ],
+    "extra_latents": [
+     "LATENT"
+    ]
+   }
+  },
+  "output": [
+   "WANVIDIMAGE_EMBEDS"
+  ]
+ },
+ "WanVideoEmptyMMAudioLatents": {
+  "input": {
+   "required": {
+    "length": [
+     "INT"
+    ]
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "WanVideoImageToVideoEncode": {
+  "input": {
+   "required": {
+    "width": [
+     "INT"
+    ],
+    "height": [
+     "INT"
+    ],
+    "num_frames": [
+     "INT"
+    ],
+    "noise_aug_strength": [
+     "FLOAT"
+    ],
+    "start_latent_strength": [
+     "FLOAT"
+    ],
+    "end_latent_strength": [
+     "FLOAT"
+    ],
+    "force_offload": [
+     "BOOLEAN"
+    ]
+   },
+   "optional": {
+    "vae": [
+     "WANVAE"
+    ],
+    "clip_embeds": [
+     "WANVIDIMAGE_CLIPEMBEDS"
+    ],
+    "start_image": [
+     "IMAGE"
+    ],
+    "end_image": [
+     "IMAGE"
+    ],
+    "control_embeds": [
+     "WANVIDIMAGE_EMBEDS"
+    ],
+    "fun_or_fl2v_model": [
+     "BOOLEAN"
+    ],
+    "temporal_mask": [
+     "MASK"
+    ],
+    "extra_latents": [
+     "LATENT"
+    ],
+    "tiled_vae": [
+     "BOOLEAN"
+    ],
+    "add_cond_latents": [
+     "ADD_COND_LATENTS"
+    ],
+    "augment_empty_frames": [
+     "FLOAT"
+    ],
+    "empty_frame_pad_image": [
+     "IMAGE"
+    ]
+   }
+  },
+  "output": [
+   "WANVIDIMAGE_EMBEDS"
+  ]
+ },
+ "WanVideoLoraSelect": {
+  "input": {
+   "required": {
+    "lora": [
+     []
+    ],
+    "strength": [
+     "FLOAT"
+    ]
+   },
+   "optional": {
+    "prev_lora": [
+     "WANVIDLORA"
+    ],
+    "blocks": [
+     "SELECTEDBLOCKS"
+    ],
+    "low_mem_load": [
+     "BOOLEAN"
+    ],
+    "merge_loras": [
+     "BOOLEAN"
+    ]
+   },
+   "hidden": {
+    "unique_id": "HIDDEN"
+   }
+  },
+  "output": [
+   "WANVIDLORA"
+  ]
+ },
+ "WanVideoModelLoader": {
+  "input": {
+   "required": {
+    "model": [
+     []
+    ],
+    "base_precision": [
+     []
+    ],
+    "quantization": [
+     []
+    ],
+    "load_device": [
+     []
+    ]
+   },
+   "optional": {
+    "attention_mode": [
+     []
+    ],
+    "compile_args": [
+     "WANCOMPILEARGS"
+    ],
+    "block_swap_args": [
+     "BLOCKSWAPARGS"
+    ],
+    "lora": [
+     "WANVIDLORA"
+    ],
+    "vram_management_args": [
+     "VRAM_MANAGEMENTARGS"
+    ],
+    "extra_model": [
+     "VACEPATH"
+    ],
+    "fantasytalking_model": [
+     "FANTASYTALKINGMODEL"
+    ],
+    "multitalk_model": [
+     "MULTITALKMODEL"
+    ],
+    "fantasyportrait_model": [
+     "FANTASYPORTRAITMODEL"
+    ],
+    "rms_norm_function": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "WANVIDEOMODEL"
+  ]
+ },
+ "WanVideoOviCFG": {
+  "input": {
+   "required": {
+    "original_text_embeds": [
+     "WANVIDEOTEXTEMBEDS"
+    ],
+    "ovi_audio_cfg": [
+     "FLOAT"
+    ]
+   },
+   "optional": {
+    "ovi_negative_text_embeds": [
+     "WANVIDEOTEXTEMBEDS"
+    ]
+   }
+  },
+  "output": [
+   "WANVIDEOTEXTEMBEDS"
+  ]
+ },
+ "WanVideoSampler": {
+  "input": {
+   "required": {
+    "model": [
+     "WANVIDEOMODEL"
+    ],
+    "image_embeds": [
+     "WANVIDIMAGE_EMBEDS"
+    ],
+    "steps": [
+     "INT"
+    ],
+    "cfg": [
+     "FLOAT"
+    ],
+    "shift": [
+     "FLOAT"
+    ],
+    "seed": [
+     "INT"
+    ],
+    "force_offload": [
+     "BOOLEAN"
+    ],
+    "scheduler": [
+     []
+    ],
+    "riflex_freq_index": [
+     "INT"
+    ]
+   },
+   "optional": {
+    "text_embeds": [
+     "WANVIDEOTEXTEMBEDS"
+    ],
+    "samples": [
+     "LATENT"
+    ],
+    "denoise_strength": [
+     "FLOAT"
+    ],
+    "feta_args": [
+     "FETAARGS"
+    ],
+    "context_options": [
+     "WANVIDCONTEXT"
+    ],
+    "cache_args": [
+     "CACHEARGS"
+    ],
+    "flowedit_args": [
+     "FLOWEDITARGS"
+    ],
+    "batched_cfg": [
+     "BOOLEAN"
+    ],
+    "slg_args": [
+     "SLGARGS"
+    ],
+    "rope_function": [
+     []
+    ],
+    "loop_args": [
+     "LOOPARGS"
+    ],
+    "experimental_args": [
+     "EXPERIMENTALARGS"
+    ],
+    "sigmas": [
+     "SIGMAS"
+    ],
+    "unianimate_poses": [
+     "UNIANIMATE_POSE"
+    ],
+    "fantasytalking_embeds": [
+     "FANTASYTALKING_EMBEDS"
+    ],
+    "uni3c_embeds": [
+     "UNI3C_EMBEDS"
+    ],
+    "multitalk_embeds": [
+     "MULTITALK_EMBEDS"
+    ],
+    "freeinit_args": [
+     "FREEINITARGS"
+    ],
+    "start_step": [
+     "INT"
+    ],
+    "end_step": [
+     "INT"
+    ],
+    "add_noise_to_samples": [
+     "BOOLEAN"
+    ]
+   }
+  },
+  "output": [
+   "LATENT",
+   "LATENT"
+  ]
+ },
+ "WanVideoTextEncode": {
+  "input": {
+   "required": {
+    "positive_prompt": [
+     "STRING"
+    ],
+    "negative_prompt": [
+     "STRING"
+    ]
+   },
+   "optional": {
+    "t5": [
+     "WANTEXTENCODER"
+    ],
+    "force_offload": [
+     "BOOLEAN"
+    ],
+    "model_to_offload": [
+     "WANVIDEOMODEL"
+    ],
+    "use_disk_cache": [
+     "BOOLEAN"
+    ],
+    "device": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "WANVIDEOTEXTEMBEDS"
+  ]
+ },
+ "WanVideoVACEEncode": {
+  "input": {
+   "required": {
+    "vae": [
+     "WANVAE"
+    ],
+    "width": [
+     "INT"
+    ],
+    "height": [
+     "INT"
+    ],
+    "num_frames": [
+     "INT"
+    ],
+    "strength": [
+     "FLOAT"
+    ],
+    "vace_start_percent": [
+     "FLOAT"
+    ],
+    "vace_end_percent": [
+     "FLOAT"
+    ]
+   },
+   "optional": {
+    "input_frames": [
+     "IMAGE"
+    ],
+    "ref_images": [
+     "IMAGE"
+    ],
+    "input_masks": [
+     "MASK"
+    ],
+    "prev_vace_embeds": [
+     "WANVIDIMAGE_EMBEDS"
+    ],
+    "tiled_vae": [
+     "BOOLEAN"
+    ]
+   }
+  },
+  "output": [
+   "WANVIDIMAGE_EMBEDS"
+  ]
+ },
+ "WanVideoVAELoader": {
+  "input": {
+   "required": {
+    "model_name": [
+     []
+    ]
+   },
+   "optional": {
+    "precision": [
+     []
+    ],
+    "compile_args": [
+     "WANCOMPILEARGS"
+    ],
+    "use_cpu_cache": [
+     "BOOLEAN"
+    ],
+    "verbose": [
+     "BOOLEAN"
+    ]
+   }
+  },
+  "output": [
+   "WANVAE"
+  ]
+ }
+}
