@@ -96,6 +96,27 @@ describe('validateJob', () => {
     expect(errorsOf({ ...base, initImagePath: 'a.png', denoise: 1.5 })).toMatch(/denoise/)
   })
 
+  it('accepts a reference image with weight and focus, and keeps them off a job without one', () => {
+    const ref = { ...base, model: 'sdxl', referenceImagePath: 'inputs/ingrid.png', referenceWeight: 0.6, referenceStart: 0, referenceEnd: 0.7, referenceFocus: 'face' }
+    expect(validateJob(ref)).toEqual({ ok: true, job: ref })
+    const result = validateJob({ ...base, referenceImagePath: 'a.png' })
+    expect(result.ok && !isVideoJob(result.job) && result.job).toEqual({ ...base, model: 'auto', referenceImagePath: 'a.png' })
+  })
+
+  it('rejects reference weight or focus without a reference image, out of range, or with FLUX', () => {
+    expect(errorsOf({ ...base, referenceWeight: 0.5 })).toMatch(/referenceWeight: only allowed together with referenceImagePath/)
+    expect(errorsOf({ ...base, referenceFocus: 'face' })).toMatch(/referenceFocus: only allowed together with referenceImagePath/)
+    expect(errorsOf({ ...base, referenceImagePath: 'a.png', referenceWeight: 2 })).toMatch(/referenceWeight: a number from 0.05 to 1.5/)
+    expect(errorsOf({ ...base, referenceImagePath: 'a.png', referenceWeight: '0.5' })).toMatch(/referenceWeight/)
+    expect(errorsOf({ ...base, referenceImagePath: 'a.png', referenceFocus: 'body' })).toMatch(/referenceFocus: one of "face", "subject"/)
+    expect(errorsOf({ ...base, referenceImagePath: '' })).toMatch(/referenceImagePath: must be a non-empty string/)
+    expect(errorsOf({ ...base, referenceImagePath: 'a\0b.png' })).toMatch(/referenceImagePath: not a usable path/)
+    expect(errorsOf({ ...base, model: 'flux', referenceImagePath: 'a.png' })).toMatch(/referenceImagePath: needs an SDXL-family model/)
+    expect(errorsOf({ ...base, referenceStart: 0.2 })).toMatch(/referenceStart: only allowed together with referenceImagePath/)
+    expect(errorsOf({ ...base, referenceImagePath: 'a.png', referenceEnd: 1.2 })).toMatch(/referenceEnd: a number from 0 to 1/)
+    expect(errorsOf({ ...base, referenceImagePath: 'a.png', referenceStart: 0.6, referenceEnd: 0.65 })).toMatch(/referenceEnd: must be at least 0.1 after referenceStart/)
+  })
+
   it('checks game asset ids against the Game Asset Studio catalogs', () => {
     expect(errorsOf({ ...base, gameAsset: { assetType: 'spaceship', style: 'pixel-16bit' } })).toMatch(/gameAsset.assetType/)
     expect(errorsOf({ ...base, gameAsset: { assetType: 'prop', style: 'oil-paint' } })).toMatch(/gameAsset.style/)

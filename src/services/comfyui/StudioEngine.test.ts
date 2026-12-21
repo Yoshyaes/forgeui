@@ -10,6 +10,7 @@ import {
   distilledStepCount,
   joinPromptParts,
   parseObjectInfo,
+  pickReferenceFiles,
   planToSettings,
   planToWorkflowSpec,
   randomStudioSeed,
@@ -17,6 +18,7 @@ import {
   resolveStudioPrompts,
   resolveStudioSeed,
   STUDIO_PIXEL_BUDGET,
+  STUDIO_REFERENCE_DEFAULTS,
   STUDIO_TIERS,
   type StudioCapabilitiesDetail,
   type StudioInstallSnapshot,
@@ -40,6 +42,8 @@ const machine = (over: Partial<StudioInstallSnapshot> = {}): StudioInstallSnapsh
   upscaleModels: ['4x-UltraSharp.pth'],
   samplers: ['euler', 'euler_ancestral', 'dpmpp_2m', 'dpmpp_2m_sde'],
   schedulers: ['simple', 'sgm_uniform', 'karras', 'normal'],
+  ipadapters: [],
+  clipVisions: [],
   nodes: ALL_NODES,
   ...over,
 })
@@ -627,6 +631,121 @@ describe('error descriptions', () => {
     expect(text).toMatch(/CheckpointLoaderSimple \[ckpt\]: Value not in list \(ckpt_name: 'x.safetensors' not in/)
     expect(describeComfyValidationError(undefined, 'fallback')).toBe('fallback')
     expect(describeComfyValidationError('plain text')).toBe('plain text')
+  })
+})
+
+// The IP-Adapter part of the target machine: ComfyUI_IPAdapter_plus, both SDXL ViT-H adapters.
+const REFERENCE_INSTALL: Partial<StudioInstallSnapshot> = {
+  ipadapters: ['ip-adapter-plus-face_sdxl_vit-h.safetensors', 'ip-adapter-plus_sdxl_vit-h.safetensors', 'model.safetensors'],
+  clipVisions: ['CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors', 'open-clip-xlm-roberta-large-vit-huge-14_visual_fp16.safetensors'],
+  nodes: [...ALL_NODES, 'IPAdapterModelLoader', 'IPAdapterAdvanced', 'CLIPVisionLoader', 'PrepImageForClipVision', 'LoadImage'],
+}
+const REF = { image: 'data:image/png;base64,AAAA' }
+
+describe('reference (IP-Adapter) — capabilities', () => {
+  it('parseObjectInfo reads the IP-Adapter and CLIP vision lists', () => {
+    const snapshot = parseObjectInfo({
+      IPAdapterModelLoader: { input: { required: { ipadapter_file: [['ip-adapter-plus_sdxl_vit-h.safetensors']] } } },
+      CLIPVisionLoader: { input: { required: { clip_name: [['CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors']] } } },
+    })
+    expect(snapshot.ipadapters).toEqual(['ip-adapter-plus_sdxl_vit-h.safetensors'])
+    expect(snapshot.clipVisions).toEqual(['CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors'])
+  })
+
+  it('finds the face and general SDXL ViT-H adapters and the ViT-H encoder on the target machine', () => {
+    expect(caps(REFERENCE_INSTALL).reference).toEqual({
+      face: 'ip-adapter-plus-face_sdxl_vit-h.safetensors',
+      subject: 'ip-adapter-plus_sdxl_vit-h.safetensors',
+      clipVision: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+    })
+  })
+
+  it('ignores adapters it cannot wire (SD1.5, ViT-bigG, FaceID) and needs the nodes and the encoder', () => {
+    const only = (ipadapters: string[]) => pickReferenceFiles({ ...machine(REFERENCE_INSTALL), ipadapters })
+    expect(only(['ip-adapter-plus_sd15.safetensors', 'ip-adapter_sdxl.safetensors', 'ip-adapter-faceid-plusv2_sdxl.bin'])).toBeUndefined()
+    expect(only(['ip-adapter-plus-face_sdxl_vit-h.safetensors'])).toEqual({
+      face: 'ip-adapter-plus-face_sdxl_vit-h.safetensors',
+      clipVision: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+    })
+    expect(caps({ ...REFERENCE_INSTALL, clipVisions: ['clip_vision_g.safetensors'] }).reference).toBeUndefined()
+    expect(caps({ ...REFERENCE_INSTALL, nodes: ALL_NODES }).reference).toBeUndefined()
+    expect(caps().reference).toBeUndefined()
+  })
+})
+
+describe('reference (IP-Adapter) — plan', () => {
+  const withRef = () => caps(REFERENCE_INSTALL)
+
+  it('on auto, routes to SDXL (the default route is FLUX) and uses the face adapter with the default weight and span', () => {
+    const p = plan({ reference: REF }, withRef())
+    expect(p.family).toBe('sdxl')
+    expect(p.reference).toEqual({
+      ipadapter: 'ip-adapter-plus-face_sdxl_vit-h.safetensors',
+      clipVision: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+      weight: STUDIO_REFERENCE_DEFAULTS.weight,
+      weightType: 'linear',
+      startAt: STUDIO_REFERENCE_DEFAULTS.start,
+      endAt: STUDIO_REFERENCE_DEFAULTS.end,
+    })
+    // The span leaves the last steps to the prompt, which is what lets an expression through.
+    expect(STUDIO_REFERENCE_DEFAULTS.end).toBeLessThan(1)
+  })
+
+  it('takes start and end from the request, clamped, and falls back to the defaults for a span under 0.1', () => {
+    expect(plan({ reference: { ...REF, start: 0, end: 1 } }, withRef()).reference).toMatchObject({ startAt: 0, endAt: 1 })
+    expect(plan({ reference: { ...REF, start: -1, end: 3 } }, withRef()).reference).toMatchObject({ startAt: 0, endAt: 1 })
+    const tight = plan({ reference: { ...REF, start: 0.5, end: 0.55 } }, withRef())
+    expect(tight.reference).toMatchObject({ startAt: STUDIO_REFERENCE_DEFAULTS.start, endAt: STUDIO_REFERENCE_DEFAULTS.end })
+    expect(tight.warnings.join(' ')).toMatch(/less than 0.1 of sampling/)
+  })
+
+  it('beats a FLUX style preference on auto, but keeps an SDXL-family preference', () => {
+    expect(plan({ reference: REF }, withRef(), { preferredFamily: 'flux' }).family).toBe('sdxl')
+    expect(plan({ reference: REF }, withRef(), { preferredFamily: 'illustrious' }).family).toBe('illustrious')
+  })
+
+  it('fails (not warns) for an explicit FLUX model or a FLUX checkpoint', () => {
+    for (const request of [{ model: 'flux' as const }, { checkpoint: 'flux1-dev-fp8.safetensors' }]) {
+      const result = resolveStudioPlan({ prompt: 'p', reference: REF, ...request }, withRef())
+      expect(result.ok).toBe(false)
+      if (!result.ok) expect(result.error).toMatch(/SDXL-family model/)
+    }
+  })
+
+  it('fails with what to install when the IP-Adapter nodes or models are missing', () => {
+    const result = resolveStudioPlan({ prompt: 'p', reference: REF }, caps())
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toMatch(/ComfyUI_IPAdapter_plus/)
+  })
+
+  it('focus "subject" uses the general adapter; a missing adapter falls back with a warning', () => {
+    expect(plan({ reference: { ...REF, focus: 'subject' } }, withRef()).reference?.ipadapter).toBe('ip-adapter-plus_sdxl_vit-h.safetensors')
+    const noFace = caps({ ...REFERENCE_INSTALL, ipadapters: ['ip-adapter-plus_sdxl_vit-h.safetensors'] })
+    const p = plan({ reference: REF }, noFace)
+    expect(p.reference?.ipadapter).toBe('ip-adapter-plus_sdxl_vit-h.safetensors')
+    expect(p.warnings.join(' ')).toMatch(/No face IP-Adapter/)
+  })
+
+  it('clamps the weight to 0.05..1.5', () => {
+    expect(plan({ reference: { ...REF, weight: 0.4 } }, withRef()).reference?.weight).toBe(0.4)
+    expect(plan({ reference: { ...REF, weight: 9 } }, withRef()).reference?.weight).toBe(1.5)
+    expect(plan({ reference: { ...REF, weight: 0 } }, withRef()).reference?.weight).toBe(0.05)
+  })
+
+  it('has no reference without one, and an empty image is no reference', () => {
+    expect(plan({}, withRef()).reference).toBeUndefined()
+    expect(plan({ reference: { image: '' } }, withRef()).reference).toBeUndefined()
+  })
+
+  it('reaches the built graph only with the uploaded filename', () => {
+    const p = plan({ reference: REF, hiresFix: true }, withRef())
+    const run = { positive: 'p', negative: 'n', seed: 1 }
+    expect(planToWorkflowSpec(p, run).reference).toBeUndefined()
+    const spec = planToWorkflowSpec(p, { ...run, referenceFilename: 'studio_ref_9.png' })
+    expect(spec.reference).toMatchObject({ filename: 'studio_ref_9.png', ipadapter: 'ip-adapter-plus-face_sdxl_vit-h.safetensors' })
+    const { prompt } = buildStudioWorkflow(spec)
+    expect(prompt.ref_load.inputs.image).toBe('studio_ref_9.png')
+    expect(prompt.hires_sample.inputs.model).toEqual(['ref_apply', 0])
   })
 })
 

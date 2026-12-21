@@ -4,7 +4,7 @@
  *
  * A job is a JSON file dropped into Documents\ForgeUI\jobs\inbox\. See jobs\README.md.
  */
-import type { StudioErrorCode, StudioIncomplete, StudioModelFamily, StudioQuality } from './studio'
+import type { StudioErrorCode, StudioIncomplete, StudioModelFamily, StudioQuality, StudioReferenceFocus } from './studio'
 
 export interface JobGameAsset {
   /** An asset type id from src/renderer/lib/gameassets/assetTypes.ts, e.g. "character-sprite". */
@@ -34,6 +34,15 @@ export interface JobSpec {
   initImagePath?: string
   /** Image-to-image strength, 0.05 to 1. Only with initImagePath. */
   denoise?: number
+  /** Identity reference (IP-Adapter): same folder rules as initImagePath. SDXL families only. */
+  referenceImagePath?: string
+  /** 0.05 to 1.5. Only with referenceImagePath. Default: the engine's (0.7). */
+  referenceWeight?: number
+  /** The part of sampling the reference steers, 0 to 1, start below end. Default: the engine's (0.2 to 0.65). */
+  referenceStart?: number
+  referenceEnd?: number
+  /** "face" (default) or "subject". Only with referenceImagePath. */
+  referenceFocus?: StudioReferenceFocus
   gameAsset?: JobGameAsset
   /** Output file base name. Defaults to the id. */
   outName?: string
@@ -109,6 +118,8 @@ export interface JobRunPayload {
   attempt: number
   /** The init image, read by the main process after the folder check. */
   initImageDataUrl?: string
+  /** The reference image, read the same way. */
+  referenceImageDataUrl?: string
 }
 
 export interface JobOutputImage {

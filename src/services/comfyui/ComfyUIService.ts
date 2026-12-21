@@ -2582,7 +2582,7 @@ class ComfyUIService {
    */
   async hasIPAdapterSupport(): Promise<boolean> {
     try {
-      const response = await fetch(`${this.baseUrl}/object_info/IPAdapterApply`)
+      const response = await fetch(`${this.baseUrl}/object_info/IPAdapterAdvanced`)
       return response.ok
     } catch {
       return false
@@ -2637,16 +2637,19 @@ class ComfyUIService {
           inputs: { ipadapter_file: ipadapterModel },
         },
         '5': {
-          class_type: 'IPAdapterApply',
+          // IPAdapterApply was removed from ComfyUI_IPAdapter_plus (v2); IPAdapterAdvanced replaces it.
+          class_type: 'IPAdapterAdvanced',
           inputs: {
             model: ['1', 0],
             ipadapter: ['4', 0],
             image: ['2', 0],
             clip_vision: ['3', 0],
             weight: weight,
-            weight_type: 'standard',
+            weight_type: 'linear',
+            combine_embeds: 'concat',
             start_at: 0.0,
             end_at: 1.0,
+            embeds_scaling: 'V only',
           },
         },
         '6': {
@@ -4392,6 +4395,18 @@ class ComfyUIService {
         }
       }
 
+      let referenceFilename: string | undefined
+      if (plan.reference && request.reference) {
+        const source = request.reference.image
+        if (/^data:/i.test(source)) {
+          const uploaded = await this.uploadImage(source, `studio_ref_${Date.now()}.png`)
+          if (!uploaded) return fail('Could not upload the reference image to ComfyUI.', described)
+          referenceFilename = uploaded
+        } else {
+          referenceFilename = source
+        }
+      }
+
       // One prompt per image: each image then really is reproducible from the seed
       // reported for it (a latent batch shares one seed), and a failure part-way
       // through a batch does not lose the images that already finished.
@@ -4410,7 +4425,7 @@ class ComfyUIService {
         // A prompt that has to run again keeps its original seed.
         const seed = orphan?.seed ?? firstSeed + i
         const built = buildStudioWorkflow(
-          planToWorkflowSpec(plan, { positive: prompts.positive, negative: prompts.negative, seed, initImageFilename })
+          planToWorkflowSpec(plan, { positive: prompts.positive, negative: prompts.negative, seed, initImageFilename, referenceFilename })
         )
         const shape = { index: i, seed, saveNodeId: built.saveNodeId, width: built.outputWidth, height: built.outputHeight }
         if (orphan && orphan.saveNodeId === shape.saveNodeId && orphan.width === shape.width && orphan.height === shape.height) {

@@ -88,3 +88,34 @@ describe('buildJobRequest: unbranded', () => {
     expect(buildJobRequest(job(), caps()).request.prompt).toBe('a red fox')
   })
 })
+
+describe('buildJobRequest: reference images', () => {
+  const REF = 'data:image/png;base64,REF'
+
+  it('adds the reference with its weight and focus to a plain job', () => {
+    const { request } = buildJobRequest(
+      job({ model: 'sdxl', referenceImagePath: 'a.png', referenceWeight: 0.6, referenceStart: 0.1, referenceEnd: 0.8, referenceFocus: 'subject' }),
+      caps(),
+      undefined,
+      REF
+    )
+    expect(request.reference).toEqual({ image: REF, weight: 0.6, start: 0.1, end: 0.8, focus: 'subject' })
+    expect(request.initImage).toBeUndefined()
+  })
+
+  it('leaves weight and focus to the engine when the job does not set them', () => {
+    const { request } = buildJobRequest(job({ referenceImagePath: 'a.png' }), caps(), undefined, REF)
+    expect(request.reference).toEqual({ image: REF })
+  })
+
+  it('adds it to a gameAsset job, next to an init image', () => {
+    const sprite = job({ count: 1, aspectRatio: '1:1', gameAsset: { assetType: 'npc-portrait', style: 'crpg-painted' }, initImagePath: 'b.png', denoise: 0.5, referenceImagePath: 'a.png' })
+    const { request } = buildJobRequest(sprite, caps(), 'data:image/png;base64,INIT', REF)
+    expect(request.reference).toEqual({ image: REF })
+    expect(request.initImage).toEqual({ image: 'data:image/png;base64,INIT', denoise: 0.5 })
+  })
+
+  it('sends no reference without the image data', () => {
+    expect(buildJobRequest(job(), caps()).request.reference).toBeUndefined()
+  })
+})

@@ -346,12 +346,21 @@ export class JobQueue {
 
     let initImageDataUrl: string | undefined
     if (job.initImagePath) {
-      const image = this.readInitImage(job.initImagePath)
+      const image = this.readJobImage(job.initImagePath)
       if ('error' in image) {
         this.fail(entry, parsed, text, image.error, job.id)
         return
       }
       initImageDataUrl = image.dataUrl
+    }
+    let referenceImageDataUrl: string | undefined
+    if (!isVideoJob(job) && job.referenceImagePath) {
+      const image = this.readJobImage(job.referenceImagePath, 'referenceImagePath')
+      if ('error' in image) {
+        this.fail(entry, parsed, text, image.error, job.id)
+        return
+      }
+      referenceImageDataUrl = image.dataUrl
     }
 
     this.currentFile = entry.name
@@ -369,7 +378,7 @@ export class JobQueue {
       return
     }
     try {
-      const outcome = await this.runWithRetry(job, initImageDataUrl)
+      const outcome = await this.runWithRetry(job, initImageDataUrl, referenceImageDataUrl)
       if (outcome === 'stopped') return // Watching was turned off while waiting; the job stays in the inbox.
       if (!outcome.result.ok) {
         this.fail(entry, parsed, text, outcome.result.error, job.id, outcome.attempts, outcome.result.errorCode)
@@ -497,28 +506,29 @@ export class JobQueue {
     this.o.log.log(`[jobs] ${job.id}: done, ${videoName} in ${dir}`)
   }
 
-  private readInitImage(requested: string): { dataUrl: string } | { error: string } {
+  private readJobImage(requested: string, field: 'initImagePath' | 'referenceImagePath' = 'initImagePath'): { dataUrl: string } | { error: string } {
     const absolute = path.isAbsolute(requested) ? requested : path.resolve(this.o.paths.root, requested)
     const allowed = resolveAllowedPath(absolute, this.o.initImageRoots)
     const where = `inside ${this.o.initImageRoots.join(' or ')}`
-    if ('error' in allowed) return { error: `initImagePath must be ${where}; "${requested}" is not.` }
+    if ('error' in allowed) return { error: `${field} must be ${where}; "${requested}" is not.` }
     let stat: fs.Stats
     try {
       stat = fs.statSync(allowed.path)
     } catch {
-      return { error: `initImagePath: "${requested}" does not exist.` }
+      return { error: `${field}: "${requested}" does not exist.` }
     }
-    if (!stat.isFile()) return { error: `initImagePath: "${requested}" is not a file.` }
-    if (stat.size > INIT_IMAGE_MAX_BYTES) return { error: `initImagePath: the image is larger than ${INIT_IMAGE_MAX_BYTES / 1024 / 1024} MB.` }
+    if (!stat.isFile()) return { error: `${field}: "${requested}" is not a file.` }
+    if (stat.size > INIT_IMAGE_MAX_BYTES) return { error: `${field}: the image is larger than ${INIT_IMAGE_MAX_BYTES / 1024 / 1024} MB.` }
     const buffer = fs.readFileSync(allowed.path)
     const type = sniffImageType(buffer)
-    if (!type) return { error: `initImagePath: "${requested}" is not a PNG, JPEG or WebP image.` }
+    if (!type) return { error: `${field}: "${requested}" is not a PNG, JPEG or WebP image.` }
     return { dataUrl: `data:${type};base64,${buffer.toString('base64')}` }
   }
 
   private async runWithRetry(
     job: JobSpec,
-    initImageDataUrl: string | undefined
+    initImageDataUrl: string | undefined,
+    referenceImageDataUrl?: string
   ): Promise<{ result: JobRunOutcome; attempts: number; startedAt: number } | 'stopped'> {
     const startedAt = this.o.now()
     // Waiting for ComfyUI to start is not a retry: the job has not run yet.
@@ -529,7 +539,12 @@ export class JobQueue {
       this.running = { id: job.id, attempt, startedAt: this.o.now() }
       this.emit()
       try {
-        return await this.o.run({ job, attempt, ...(initImageDataUrl ? { initImageDataUrl } : {}) })
+        return await this.o.run({
+          job,
+          attempt,
+          ...(initImageDataUrl ? { initImageDataUrl } : {}),
+          ...(referenceImageDataUrl ? { referenceImageDataUrl } : {}),
+        })
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }

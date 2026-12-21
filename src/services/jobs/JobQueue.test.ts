@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ensureJobFolders, isComfyRestartError, isLocalComfyViewUrl, jobPaths, JobQueue, mergeAttempts, sniffImageType, type JobPaths } from './JobQueue'
 import { JOB_README_MARKER } from './jobReadme'
+import { validateJob } from './jobSchema'
 import type { JobFolderStatus, JobRunOutcome, JobRunPayload, VideoJobOutcome, VideoJobSpec } from '../../shared/jobs'
 
 const PNG = Buffer.from(
@@ -105,6 +106,15 @@ describe('job folders', () => {
     expect(readme).toContain('"id": "castle-dawn-01"')
     expect(readme).toContain('`character-sprite`')
     expect(readme).toContain('`pixel-16bit`')
+  })
+
+  it('documents the reference fields, and every example job in the README is one the validator accepts', () => {
+    const readme = fs.readFileSync(path.join(paths.root, 'README.md'), 'utf8')
+    for (const key of ['referenceImagePath', 'referenceWeight', 'referenceStart', 'referenceEnd', 'referenceFocus']) expect(readme).toContain(`\`${key}\``)
+    const examples = [...readme.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]))
+    expect(examples.length).toBeGreaterThanOrEqual(6)
+    expect(examples.some(e => e.referenceImagePath)).toBe(true)
+    for (const example of examples) expect(validateJob(example)).toMatchObject({ ok: true })
   })
 
   it('leaves a README alone once the marker line is removed', () => {
@@ -323,6 +333,37 @@ describe('JobQueue: init images go through the allowed-folder guard', () => {
     await queue.drain()
     expect(readJson(path.join(paths.failed, 'missing.json')).error).toMatch(/does not exist/)
     expect(readJson(path.join(paths.failed, 'fake.json')).error).toMatch(/not a PNG, JPEG or WebP/)
+    expect(run).not.toHaveBeenCalled()
+  })
+})
+
+describe('JobQueue: reference images go through the same guard', () => {
+  it('reads a reference image inside the jobs folder and sends it with the job', async () => {
+    fs.mkdirSync(path.join(paths.root, 'inputs'))
+    fs.writeFileSync(path.join(paths.root, 'inputs', 'ingrid.png'), PNG)
+    writeJob('a.json', job({ model: 'sdxl', referenceImagePath: 'inputs/ingrid.png', referenceWeight: 0.6 }))
+    await queue.drain()
+    expect(run.mock.calls[0][0].referenceImageDataUrl).toBe(`data:image/png;base64,${PNG.toString('base64')}`)
+    expect(run.mock.calls[0][0].initImageDataUrl).toBeUndefined()
+    expect(run.mock.calls[0][0].job).toMatchObject({ referenceImagePath: 'inputs/ingrid.png', referenceWeight: 0.6 })
+  })
+
+  it('fails the job, naming referenceImagePath, for a file outside the allowed folders', async () => {
+    fs.writeFileSync(path.join(outside, 'secret.png'), PNG)
+    const readSpy = vi.spyOn(fs, 'readFileSync')
+    writeJob('a.json', job({ referenceImagePath: path.join(outside, 'secret.png') }))
+    await queue.drain()
+    const reads = readSpy.mock.calls.map(c => String(c[0]))
+    readSpy.mockRestore()
+    expect(reads.some(r => r.includes('secret.png'))).toBe(false)
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/referenceImagePath must be inside/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('fails the job when the reference is missing', async () => {
+    writeJob('a.json', job({ referenceImagePath: 'nope.png' }))
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/referenceImagePath: "nope.png" does not exist/)
     expect(run).not.toHaveBeenCalled()
   })
 })

@@ -384,3 +384,63 @@ describe('size helpers', () => {
     }
   })
 })
+
+describe('buildStudioWorkflow — IP-Adapter reference', () => {
+  const reference = {
+    filename: 'studio_ref_1.png',
+    ipadapter: 'ip-adapter-plus-face_sdxl_vit-h.safetensors',
+    clipVision: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+    weight: 0.75,
+    weightType: 'linear',
+    startAt: 0,
+    endAt: 1,
+  }
+
+  it('loads, preps and applies the reference with every input IPAdapterAdvanced requires', () => {
+    const { prompt } = buildStudioWorkflow(sdxl({ reference }))
+    expect(prompt.ref_load.inputs.image).toBe('studio_ref_1.png')
+    expect(prompt.ref_prep).toMatchObject({ class_type: 'PrepImageForClipVision', inputs: { image: ['ref_load', 0], crop_position: 'center' } })
+    expect(prompt.ref_ipadapter.inputs.ipadapter_file).toBe(reference.ipadapter)
+    expect(prompt.ref_clip_vision.inputs.clip_name).toBe(reference.clipVision)
+    expect(prompt.ref_apply).toEqual({
+      class_type: 'IPAdapterAdvanced',
+      inputs: {
+        model: ['ckpt', 0],
+        ipadapter: ['ref_ipadapter', 0],
+        image: ['ref_prep', 0],
+        clip_vision: ['ref_clip_vision', 0],
+        weight: 0.75,
+        weight_type: 'linear',
+        combine_embeds: 'concat',
+        start_at: 0,
+        end_at: 1,
+        embeds_scaling: 'V only',
+      },
+    })
+    expect(prompt.sample.inputs.model).toEqual(['ref_apply', 0])
+  })
+
+  it('patches the model after the LoRAs and before PAG, so PAG and hires both keep the likeness', () => {
+    const { prompt } = buildStudioWorkflow(
+      sdxl({
+        reference,
+        loras: [{ name: 'a.safetensors', strength: 1 }],
+        pagScale: 3,
+        hires: { scale: 1.5, denoise: 0.4, steps: 12, method: 'pixel' },
+      })
+    )
+    expect(prompt.ref_apply.inputs.model).toEqual(['lora1', 0])
+    expect(prompt.pag.inputs.model).toEqual(['ref_apply', 0])
+    expect(prompt.sample.inputs.model).toEqual(['pag', 0])
+    expect(prompt.hires_sample.inputs.model).toEqual(['ref_apply', 0])
+  })
+
+  it('adds no reference nodes without a reference', () => {
+    const { prompt } = buildStudioWorkflow(sdxl())
+    expect(Object.keys(prompt).some((id) => id.startsWith('ref_'))).toBe(false)
+  })
+
+  it('refuses a reference on FLUX (the IP-Adapters are SDXL models)', () => {
+    expect(() => buildStudioWorkflow(flux({ reference }))).toThrow(/SDXL/)
+  })
+})

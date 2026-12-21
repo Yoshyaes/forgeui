@@ -29,9 +29,18 @@ export interface JobBuild {
 
 const round64 = (n: number) => Math.max(256, Math.round(n / 64) * 64)
 
-export function buildJobRequest(job: JobSpec, capabilities: StudioCaps | null, initImageDataUrl?: string): JobBuild {
+export function buildJobRequest(job: JobSpec, capabilities: StudioCaps | null, initImageDataUrl?: string, referenceImageDataUrl?: string): JobBuild {
   const notes: string[] = []
   const initImage = initImageDataUrl ? { image: initImageDataUrl, denoise: job.denoise ?? JOB_DEFAULT_DENOISE } : null
+  const reference: StudioGenerateRequest['reference'] = referenceImageDataUrl
+    ? {
+        image: referenceImageDataUrl,
+        ...(job.referenceWeight !== undefined ? { weight: job.referenceWeight } : {}),
+        ...(job.referenceStart !== undefined ? { start: job.referenceStart } : {}),
+        ...(job.referenceEnd !== undefined ? { end: job.referenceEnd } : {}),
+        ...(job.referenceFocus ? { focus: job.referenceFocus } : {}),
+      }
+    : undefined
   // "unbranded": FLUX ignores negative prompts, so plain uniforms are asked for in the prompt itself.
   const prompt = applyUnbranded(job.prompt, job.unbranded)
 
@@ -49,6 +58,7 @@ export function buildJobRequest(job: JobSpec, capabilities: StudioCaps | null, i
       initImage,
       capabilities,
     })
+    if (reference) request.reference = reference
     return { request, notes }
   }
 
@@ -82,5 +92,6 @@ export function buildJobRequest(job: JobSpec, capabilities: StudioCaps | null, i
   notes.push(...build.notes)
   const request: StudioGenerateRequest = { ...build.request }
   if (initImage) request.initImage = initImage
+  if (reference) request.reference = reference
   return { request, gameAsset: { build, tileable: !!assetType.tileable }, notes }
 }

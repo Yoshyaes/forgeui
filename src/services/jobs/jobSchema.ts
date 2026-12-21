@@ -18,7 +18,7 @@ import {
   type VideoJobModel,
   type VideoJobSpec,
 } from '../../shared/jobs'
-import type { StudioModelFamily, StudioQuality } from '../../shared/studio'
+import type { StudioModelFamily, StudioQuality, StudioReferenceFocus } from '../../shared/studio'
 
 export const JOB_KEYS = [
   'kind',
@@ -32,10 +32,17 @@ export const JOB_KEYS = [
   'seed',
   'initImagePath',
   'denoise',
+  'referenceImagePath',
+  'referenceWeight',
+  'referenceStart',
+  'referenceEnd',
+  'referenceFocus',
   'gameAsset',
   'outName',
   'unbranded',
 ] as const
+
+export const JOB_REFERENCE_FOCUSES: readonly StudioReferenceFocus[] = ['face', 'subject']
 
 /** Keys a `"kind": "video"` job may have. */
 export const VIDEO_JOB_KEYS = [
@@ -100,7 +107,10 @@ export function validateJob(raw: unknown): JobValidation {
   const unknown = Object.keys(raw).filter(k => !(JOB_KEYS as readonly string[]).includes(k))
   if (unknown.length) errors.push(`Unknown key${unknown.length > 1 ? 's' : ''}: ${list(unknown)}. Allowed keys: ${list(JOB_KEYS)}.`)
 
-  const { id, prompt, negativePrompt, aspectRatio, count, quality, model, seed, initImagePath, denoise, gameAsset, outName, unbranded } = raw
+  const {
+    id, prompt, negativePrompt, aspectRatio, count, quality, model, seed, initImagePath, denoise,
+    referenceImagePath, referenceWeight, referenceStart, referenceEnd, referenceFocus, gameAsset, outName, unbranded,
+  } = raw
 
   if (!isSafeJobName(id)) errors.push('id: required; 1-64 characters, letters, digits, "-" and "_", starting with a letter or digit.')
 
@@ -142,6 +152,33 @@ export function validateJob(raw: unknown): JobValidation {
     }
   }
 
+  if (referenceImagePath !== undefined) {
+    if (typeof referenceImagePath !== 'string' || !referenceImagePath.trim()) errors.push('referenceImagePath: must be a non-empty string.')
+    else if (referenceImagePath.length > MAX_PATH_CHARS || referenceImagePath.includes('\0')) errors.push('referenceImagePath: not a usable path.')
+    if (model === 'flux') errors.push('referenceImagePath: needs an SDXL-family model; use model "sdxl", "illustrious" or "auto", not "flux".')
+  }
+  if (referenceWeight !== undefined) {
+    if (referenceImagePath === undefined) errors.push('referenceWeight: only allowed together with referenceImagePath.')
+    else if (typeof referenceWeight !== 'number' || !Number.isFinite(referenceWeight) || referenceWeight < 0.05 || referenceWeight > 1.5) {
+      errors.push('referenceWeight: a number from 0.05 to 1.5.')
+    }
+  }
+  const isFraction = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1
+  for (const [key, value] of [['referenceStart', referenceStart], ['referenceEnd', referenceEnd]] as const) {
+    if (value === undefined) continue
+    if (referenceImagePath === undefined) errors.push(`${key}: only allowed together with referenceImagePath.`)
+    else if (!isFraction(value)) errors.push(`${key}: a number from 0 to 1.`)
+  }
+  if (isFraction(referenceStart) && isFraction(referenceEnd) && referenceEnd - referenceStart < 0.1) {
+    errors.push('referenceEnd: must be at least 0.1 after referenceStart.')
+  }
+  if (referenceFocus !== undefined) {
+    if (referenceImagePath === undefined) errors.push('referenceFocus: only allowed together with referenceImagePath.')
+    else if (typeof referenceFocus !== 'string' || !(JOB_REFERENCE_FOCUSES as readonly string[]).includes(referenceFocus)) {
+      errors.push(`referenceFocus: one of ${list(JOB_REFERENCE_FOCUSES)}.`)
+    }
+  }
+
   let asset: JobGameAsset | undefined
   if (gameAsset !== undefined) {
     const checked = validateGameAsset(gameAsset)
@@ -170,6 +207,13 @@ export function validateJob(raw: unknown): JobValidation {
   if (initImagePath !== undefined) {
     job.initImagePath = initImagePath as string
     job.denoise = (denoise as number | undefined) ?? JOB_DEFAULT_DENOISE
+  }
+  if (referenceImagePath !== undefined) {
+    job.referenceImagePath = referenceImagePath as string
+    if (referenceWeight !== undefined) job.referenceWeight = referenceWeight as number
+    if (referenceStart !== undefined) job.referenceStart = referenceStart as number
+    if (referenceEnd !== undefined) job.referenceEnd = referenceEnd as number
+    if (referenceFocus !== undefined) job.referenceFocus = referenceFocus as StudioReferenceFocus
   }
   if (asset) job.gameAsset = asset
   if (outName !== undefined) job.outName = outName as string

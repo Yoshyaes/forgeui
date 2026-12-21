@@ -63,8 +63,10 @@ function gameAssetTransform(gameAsset: NonNullable<JobBuild['gameAsset']>, subje
   }
 }
 
-export async function runJobInPanel(payload: Pick<JobRunPayload, 'job' | 'initImageDataUrl'> & { attempt?: number }): Promise<JobRunOutcome> {
-  const { job, initImageDataUrl, attempt } = payload
+export async function runJobInPanel(
+  payload: Pick<JobRunPayload, 'job' | 'initImageDataUrl' | 'referenceImageDataUrl'> & { attempt?: number }
+): Promise<JobRunOutcome> {
+  const { job, initImageDataUrl, referenceImageDataUrl, attempt } = payload
   try {
     await waitForPanelIdle()
 
@@ -75,7 +77,7 @@ export async function runJobInPanel(payload: Pick<JobRunPayload, 'job' | 'initIm
       capabilities = null
     }
 
-    const built = buildJobRequest(job, capabilities, initImageDataUrl)
+    const built = buildJobRequest(job, capabilities, initImageDataUrl, referenceImageDataUrl)
     // The user may have started a generation while capabilities loaded.
     while (useStudioSession.getState().isGenerating) await waitForPanelIdle()
 

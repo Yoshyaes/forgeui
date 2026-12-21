@@ -25,7 +25,7 @@ import type {
   StudioQuality,
   StudioErrorCode,
 } from '../../shared/studio'
-import { studioSizeMultiple, type StudioHiresMethod, type StudioWorkflowSpec } from './StudioWorkflow'
+import { studioSizeMultiple, type StudioHiresMethod, type StudioReferenceSpec, type StudioWorkflowSpec } from './StudioWorkflow'
 
 // ---------------------------------------------------------------------------
 // Capabilities
@@ -43,8 +43,18 @@ export interface StudioInstallSnapshot {
   upscaleModels: string[]
   samplers: string[]
   schedulers: string[]
+  /** models/ipadapter and models/clip_vision (empty when the IP-Adapter nodes are missing). */
+  ipadapters: string[]
+  clipVisions: string[]
   /** Every node class ComfyUI knows about. */
   nodes: string[]
+}
+
+/** Files the reference stage uses: SDXL ViT-H IP-Adapters and their CLIP vision encoder. */
+export interface StudioReferenceFiles {
+  face?: string
+  subject?: string
+  clipVision: string
 }
 
 export interface StudioFluxFiles {
@@ -65,6 +75,8 @@ export interface StudioCapabilitiesDetail extends StudioCapabilities {
   schedulers: string[]
   /** Seamless-tile seam healing is possible (needs core mask/crop/stitch nodes). */
   tileable: boolean
+  /** Identity references are possible: the IP-Adapter Plus nodes and SDXL ViT-H models are installed. */
+  reference?: StudioReferenceFiles
   /** Models Ollama currently holds in VRAM (they compete with image generation for the GPU). */
   ollamaLoadedModels?: string[]
 }
@@ -89,8 +101,27 @@ export function parseObjectInfo(objectInfo: Record<string, any> | null | undefin
     upscaleModels: combo('UpscaleModelLoader', 'model_name'),
     samplers: combo('KSampler', 'sampler_name'),
     schedulers: combo('KSampler', 'scheduler'),
+    ipadapters: combo('IPAdapterModelLoader', 'ipadapter_file'),
+    clipVisions: combo('CLIPVisionLoader', 'clip_name'),
     nodes: Object.keys(info),
   }
+}
+
+const REFERENCE_NODES = ['IPAdapterModelLoader', 'IPAdapterAdvanced', 'CLIPVisionLoader', 'PrepImageForClipVision', 'LoadImage']
+
+/**
+ * The SDXL IP-Adapters this engine knows how to wire: the ViT-H "plus" models, which pair with
+ * the ViT-H CLIP vision encoder. Other adapters (SD1.5, ViT-bigG, FaceID) need other encoders or
+ * nodes and are ignored.
+ */
+export function pickReferenceFiles(snapshot: Pick<StudioInstallSnapshot, 'ipadapters' | 'clipVisions' | 'nodes'>): StudioReferenceFiles | undefined {
+  if (!REFERENCE_NODES.every((n) => snapshot.nodes.includes(n))) return undefined
+  const sdxlVitH = snapshot.ipadapters.filter((n) => /sdxl/i.test(n) && /vit[-_]?h/i.test(n) && /plus/i.test(n))
+  const face = sdxlVitH.find((n) => /face/i.test(n))
+  const subject = sdxlVitH.find((n) => !/face/i.test(n))
+  const clipVision = pickFirst(snapshot.clipVisions, /vit[-_]?h[-_]?14/i, /vit[-_]?h/i)
+  if (!clipVision || (!face && !subject)) return undefined
+  return { ...(face ? { face } : {}), ...(subject ? { subject } : {}), clipVision }
 }
 
 const NOT_AN_SDXL_IMAGE_MODEL = /ltx|wan[\d_.-]|svd|video|hunyuan|cosmos|mochi|animatediff|flux|sd3|sd_?3\.?5|sd[_-]?1[._-]?5|v1-5|sd15|sd[_-]?2[._-]?1|stable[_-]?cascade|inpaint|refiner/i
@@ -179,6 +210,7 @@ export function buildStudioCapabilities(
     samplers: snapshot.samplers,
     schedulers: snapshot.schedulers,
     tileable: TILE_NODES.every((n) => snapshot.nodes.includes(n)),
+    reference: pickReferenceFiles(snapshot),
   }
 }
 
@@ -242,7 +274,18 @@ export const STUDIO_TIERS: Record<StudioModelFamily, Record<StudioQuality, Studi
 }
 
 /** PAG scale used when a request turns PAG on for a tier that has it off. */
-export const STUDIO_PAG_DEFAULT_SCALE: Record<StudioModelFamily, number> = { flux: 0, sdxl: 3, illustrious: 2.5, 'sdxl-lightning': 1.5 }
+/**
+ * Reference defaults, chosen by generating expression, angle and room shots of one character
+ * with Juggernaut X and the plus-face adapter: applied over the whole run (0..1) the adapter froze
+ * the reference's expression on every image at any weight from 0.5 up, and a later start alone
+ * did not free it; stopping at 0.65 let the prompt's smile and head turn through while the face
+ * stayed recognisably the same person.
+ */
+export const STUDIO_REFERENCE_DEFAULTS = { weight: 0.7, start: 0.2, end: 0.65 } as const
+/** The shortest part of sampling a reference may steer. */
+const REFERENCE_MIN_SPAN = 0.1
+
+export const STUDIO_PAG_DEFAULT_SCALE: Record<StudioModelFamily, number> ={ flux: 0, sdxl: 3, illustrious: 2.5, 'sdxl-lightning': 1.5 }
 
 /** Seam-healing passes for `tileable`: enough denoise to rebuild the seam, sampled with the plain model. */
 export const STUDIO_TILE_SETTINGS: Record<StudioModelFamily, { denoise: number; steps: number }> = {
@@ -319,6 +362,8 @@ export interface StudioPlan {
   upscale?: { model: string; factor: 2 | 4 }
   /** Present when the request has an initImage. */
   initDenoise?: number
+  /** Present when the request has a reference: everything but the uploaded filename. */
+  reference?: Omit<StudioReferenceSpec, 'filename'>
   batchSize: number
   /** False when the negative prompt cannot affect the result (cfg 1), so it is not sent. */
   usesNegative: boolean
@@ -416,7 +461,12 @@ export function resolveStudioPlan(
     return { ok: false, error: 'ComfyUI is not reachable. Start ComfyUI and try again.', warnings }
   }
 
-  const routed = resolveFamily(request, capabilities, hints, warnings)
+  // The installed IP-Adapters are SDXL ones, so on Auto a reference steers routing to SDXL
+  // (the default route and text-heavy prompts otherwise go to FLUX).
+  const wantsReference = typeof request.reference?.image === 'string' && request.reference.image.length > 0
+  const routingHints: StudioPlanHints =
+    wantsReference && (!hints.preferredFamily || hints.preferredFamily === 'flux') ? { ...hints, preferredFamily: 'sdxl' } : hints
+  const routed = resolveFamily(request, capabilities, routingHints, warnings)
   if (!routed) {
     return {
       ok: false,
@@ -426,6 +476,48 @@ export function resolveStudioPlan(
   }
   const { family, checkpoint } = routed
   const flux = family === 'flux'
+
+  // --- Identity reference -------------------------------------------------
+  // Fails instead of warning: someone who asked for the same face would otherwise get a stranger.
+  let reference: StudioPlan['reference']
+  if (wantsReference) {
+    if (flux) {
+      return {
+        ok: false,
+        error: 'A reference image needs an SDXL-family model (the installed IP-Adapters are for SDXL), but FLUX was chosen. Use model "sdxl", "illustrious" or "auto".',
+        warnings,
+      }
+    }
+    const files = detail.reference
+    if (!files) {
+      return {
+        ok: false,
+        error:
+          'A reference image needs the ComfyUI_IPAdapter_plus nodes, an SDXL ViT-H IP-Adapter in models/ipadapter (e.g. ip-adapter-plus-face_sdxl_vit-h.safetensors) and the ViT-H CLIP vision model in models/clip_vision.',
+        warnings,
+      }
+    }
+    const focus = request.reference!.focus === 'subject' ? 'subject' : 'face'
+    const ipadapter = focus === 'face' ? files.face ?? files.subject : files.subject ?? files.face
+    if (focus === 'face' && !files.face) warnings.push('No face IP-Adapter is installed; used the general one, which holds a face less tightly.')
+    if (focus === 'subject' && !files.subject) warnings.push('No general IP-Adapter is installed; used the face one, which ignores clothes and colours.')
+    const { weight, start, end } = request.reference!
+    let startAt = isNum(start) ? clamp(start, 0, 0.9) : STUDIO_REFERENCE_DEFAULTS.start
+    let endAt = isNum(end) ? clamp(end, 0.1, 1) : STUDIO_REFERENCE_DEFAULTS.end
+    if (endAt - startAt < REFERENCE_MIN_SPAN) {
+      warnings.push(`The reference's start and end leave it less than ${REFERENCE_MIN_SPAN} of sampling; used ${STUDIO_REFERENCE_DEFAULTS.start}..${STUDIO_REFERENCE_DEFAULTS.end}.`)
+      startAt = STUDIO_REFERENCE_DEFAULTS.start
+      endAt = STUDIO_REFERENCE_DEFAULTS.end
+    }
+    reference = {
+      ipadapter: ipadapter!,
+      clipVision: files.clipVision,
+      weight: isNum(weight) ? clamp(weight, 0.05, 1.5) : STUDIO_REFERENCE_DEFAULTS.weight,
+      weightType: 'linear',
+      startAt,
+      endAt,
+    }
+  }
   const quality: StudioQuality = request.quality ?? 'standard'
   const tier = STUDIO_TIERS[family][quality] ?? STUDIO_TIERS[family].standard
 
@@ -593,6 +685,7 @@ export function resolveStudioPlan(
     tileable,
     upscale,
     initDenoise,
+    reference,
     batchSize,
     // At cfg 1 the sampler never evaluates the negative conditioning.
     usesNegative: cfg > 1,
@@ -618,7 +711,7 @@ export function planToSettings(plan: StudioPlan): NonNullable<StudioGenerateResu
 
 export function planToWorkflowSpec(
   plan: StudioPlan,
-  run: { positive: string; negative: string; seed: number; initImageFilename?: string; filenamePrefix?: string }
+  run: { positive: string; negative: string; seed: number; initImageFilename?: string; referenceFilename?: string; filenamePrefix?: string }
 ): StudioWorkflowSpec {
   return {
     family: plan.family,
@@ -642,6 +735,7 @@ export function planToWorkflowSpec(
       plan.initDenoise !== undefined && run.initImageFilename
         ? { filename: run.initImageFilename, denoise: plan.initDenoise }
         : undefined,
+    reference: plan.reference && run.referenceFilename ? { ...plan.reference, filename: run.referenceFilename } : undefined,
     hires: plan.hires,
     tileable: plan.tileable,
     upscale: plan.upscale,

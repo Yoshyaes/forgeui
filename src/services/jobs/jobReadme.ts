@@ -9,6 +9,7 @@ import { GAME_ART_STYLES } from '../../renderer/lib/gameassets/styles'
 import { JOB_DEFAULT_DENOISE, JOB_MAX_PROMPT_CHARS, UNBRANDED_PROMPT_SUFFIX } from '../../shared/jobs'
 import { JOB_ASPECT_RATIOS, JOB_MODELS, JOB_QUALITIES, VIDEO_JOB_LIMITS, VIDEO_JOB_MODELS } from './jobSchema'
 import { VIDEO_JOB_DEFAULT_NEGATIVE } from './videoJob'
+import { STUDIO_REFERENCE_DEFAULTS } from '../comfyui/StudioEngine'
 import type { JobPaths } from './JobQueue'
 
 /** First line of a README that ForgeUI may refresh. Remove it to keep your own edits. */
@@ -44,6 +45,16 @@ export function buildJobReadme(paths: JobPaths): string {
     initImagePath: 'inputs/castle.png',
     denoise: 0.5,
   }
+  const sameFace = {
+    id: 'detective-smiling-01',
+    prompt: 'head-and-shoulders portrait of the detective, laughing with a big warm smile, rain on the window behind her',
+    aspectRatio: '4:5',
+    count: 2,
+    quality: 'standard',
+    model: 'sdxl',
+    referenceImagePath: 'inputs/detective-face.png',
+  }
+  const ref = STUDIO_REFERENCE_DEFAULTS
 
   const video = {
     kind: 'video',
@@ -100,6 +111,16 @@ ${JSON.stringify(sprite, null, 2)}
 ${JSON.stringify(img2img, null, 2)}
 \`\`\`
 
+## Example: the same person in another shot
+
+Every image keeps the face of \`referenceImagePath\` (IP-Adapter, SDXL models only) while the prompt
+sets the expression, angle, framing and setting. Give it a crop of just the head: the face model
+copies whatever pose and expression it sees.
+
+\`\`\`json
+${JSON.stringify(sameFace, null, 2)}
+\`\`\`
+
 ## Example: plain uniforms (no logos)
 
 \`\`\`json
@@ -129,6 +150,10 @@ fields of an image job; a video job (\`"kind": "video"\`) has its own list, furt
 | \`seed\` | no | A whole number. Image *n* uses seed + *n* - 1. Omit for a random seed. |
 | \`initImagePath\` | no | A PNG, JPEG or WebP to start from. Absolute, or relative to this folder. It must be inside \`${paths.root}\` or ForgeUI's images folder; anything else fails the job. |
 | \`denoise\` | no | With \`initImagePath\` only: 0.05 (stay close) to 1 (ignore the image). Default ${JOB_DEFAULT_DENOISE}. |
+| \`referenceImagePath\` | no | An image whose subject every result keeps (IP-Adapter): same folder rules as \`initImagePath\`. Needs an SDXL-family model, so not with \`"model": "flux"\`; on \`auto\` it picks SDXL. Needs the ComfyUI_IPAdapter_plus nodes, an SDXL ViT-H IP-Adapter and the ViT-H CLIP vision model. |
+| \`referenceWeight\` | no | With \`referenceImagePath\` only: 0.05 to 1.5. Default ${ref.weight}. Higher holds the likeness harder and copies more of the reference's pose and expression. |
+| \`referenceStart\`, \`referenceEnd\` | no | With \`referenceImagePath\` only: the part of sampling the reference steers, 0 to 1, end at least 0.1 after start. Default ${ref.start} to ${ref.end}: the prompt alone sets the pose first and the expression last. 0 to 1 holds the face hardest but puts the reference's expression on every image. |
+| \`referenceFocus\` | no | With \`referenceImagePath\` only: \`face\` (default, the face model) or \`subject\` (the general model: also clothes and colours, but a looser face). |
 | \`gameAsset\` | no | \`{ "assetType": ..., "style": ..., "removeBackground": true/false }\`. Builds the prompt the way the Game Asset Studio does and applies its clean-up (background removal, pixel grid, palette). \`removeBackground\` is optional; the style decides when it is left out. |
 | \`outName\` | no | Base name for the output files. Same rules as \`id\`. Default: the id. |
 | \`unbranded\` | no | \`true\` adds plain-uniform wording to the end of the prompt, for photoreal people in uniforms. FLUX ignores negative prompts, so "no logos" there does nothing; this asks for the plain version instead: "${UNBRANDED_PROMPT_SUFFIX}". |
