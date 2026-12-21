@@ -521,7 +521,7 @@ describe('ComfyUI restarts during a generation', () => {
     expect(historyUrls.every((url) => url.endsWith('/history/p1'))).toBe(true)
   })
 
-  it('keeps images that finished before the restart, and says what was lost', async () => {
+  it('keeps images that finished before the restart, and says how many are missing', async () => {
     backend.history.p1 = success('p1', 'ForgeUI_studio_00001_.png').p1
     backend.history.p2 = null
     onPoll = (kind) => {
@@ -530,7 +530,9 @@ describe('ComfyUI restarts during a generation', () => {
     const result = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', seed: 1, batchSize: 2 })
     expect(result.success).toBe(true)
     expect(result.images).toHaveLength(1)
-    expect(result.warnings?.join(' ')).toMatch(/1 of 2 images failed: ComfyUI restarted during this job/)
+    expect(result.incomplete).toEqual({ missing: 1, total: 2, errorCode: 'comfy-restarted' })
+    // Missing images can be retried, so they are not reported as failures.
+    expect(result.warnings?.join(' ') ?? '').not.toMatch(/images failed/)
     expect(result.errorCode).toBeUndefined()
   })
 
@@ -667,6 +669,65 @@ describe('ComfyUI restarts during a generation', () => {
       Object.assign(backend.history, success('p1', 'ForgeUI_studio_00071_.png'), success('p2', 'ForgeUI_studio_00072_.png'))
       await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:old' })
       expect(backend.prompts).toHaveLength(4)
+    })
+
+    /** First try: image 1 of 2 finishes, then ComfyUI goes away and image 2 is lost. */
+    async function firstTryHalfDone(resumeKey: string) {
+      backend.history.p1 = success('p1', 'ForgeUI_studio_00001_.png').p1
+      backend.history.p2 = null
+      onPoll = (kind) => {
+        if (kind === 'history' && calls.history === 2) phase = 'down'
+      }
+      const first = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', seed: 100, batchSize: 2, resumeKey })
+      expect(first.success).toBe(true)
+      expect(first.images.map((i) => i.seed)).toEqual([100])
+      expect(first.incomplete).toEqual({ missing: 1, total: 2, errorCode: 'comfy-restarted' })
+      onPoll = () => {}
+    }
+
+    it('a batch cut short: the retry generates only the missing image, with its original seed', async () => {
+      await firstTryHalfDone('job:half-batch')
+      phase = 'back' // a real restart: p2 is gone
+      const historyBefore = vi.mocked(fetch).mock.calls.length
+      const retry = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:half-batch' })
+      expect(retry.success).toBe(true)
+      expect(retry.incomplete).toBeUndefined()
+      expect(backend.prompts).toHaveLength(3) // one new prompt, not two
+      expect(seedOf(backend.prompts[2])).toBe(101)
+      expect(retry.images.map((i) => i.seed)).toEqual([101])
+      // The image that already came back is not looked up or fetched again.
+      const urls = vi.mocked(fetch).mock.calls.slice(historyBefore).map(([url]) => String(url))
+      expect(urls.some((u) => u.endsWith('/history/p1'))).toBe(false)
+    })
+
+    it('a batch cut short whose missing prompt ComfyUI still finished: the retry just collects it', async () => {
+      await firstTryHalfDone('job:half-kept')
+      phase = 'back'
+      Object.assign(backend.history, success('p2', 'ForgeUI_studio_00002_.png'))
+      const retry = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:half-kept' })
+      expect(backend.prompts).toHaveLength(2)
+      expect(retry.images.map((i) => [new URL(i.url).searchParams.get('filename'), i.seed])).toEqual([['ForgeUI_studio_00002_.png', 101]])
+    })
+
+    it('remembers what finished across tries: a retry that is cut off again still skips it next time', async () => {
+      await firstTryHalfDone('job:twice')
+      // Second try: ComfyUI goes away again before the requeued image finishes.
+      phase = 'back'
+      backend.onPrompt = (_body, n) => ({ status: 200, body: { prompt_id: `p${n}`, number: n } })
+      onPoll = (kind) => {
+        if (kind === 'history') {
+          backend.history.p3 = null
+          phase = 'down'
+        }
+      }
+      const second = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:twice' })
+      expect(second.errorCode).toBe('comfy-restarted')
+      expect(svc.studioOrphans.get('job:twice')).toMatchObject({ done: [0], prompts: [{ index: 1, seed: 101, promptId: 'p3' }] })
+      onPoll = () => {}
+      phase = 'back'
+      const third = await comfyuiService.generateStudio({ prompt: 'x', model: 'sdxl', quality: 'draft', batchSize: 2, resumeKey: 'job:twice' })
+      expect(third.success).toBe(true)
+      expect(backend.prompts.slice(3).map(seedOf)).toEqual([101])
     })
 
     it('a run that finished normally leaves nothing behind', async () => {

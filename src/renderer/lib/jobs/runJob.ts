@@ -63,8 +63,10 @@ function gameAssetTransform(gameAsset: NonNullable<JobBuild['gameAsset']>, subje
   }
 }
 
-export async function runJobInPanel(payload: Pick<JobRunPayload, 'job' | 'initImageDataUrl'> & { attempt?: number }): Promise<JobRunOutcome> {
-  const { job, initImageDataUrl, attempt } = payload
+export async function runJobInPanel(
+  payload: Pick<JobRunPayload, 'job' | 'initImageDataUrl' | 'referenceImageDataUrl'> & { attempt?: number }
+): Promise<JobRunOutcome> {
+  const { job, initImageDataUrl, referenceImageDataUrl, attempt } = payload
   try {
     await waitForPanelIdle()
 
@@ -75,7 +77,7 @@ export async function runJobInPanel(payload: Pick<JobRunPayload, 'job' | 'initIm
       capabilities = null
     }
 
-    const built = buildJobRequest(job, capabilities, initImageDataUrl)
+    const built = buildJobRequest(job, capabilities, initImageDataUrl, referenceImageDataUrl)
     // The user may have started a generation while capabilities loaded.
     while (useStudioSession.getState().isGenerating) await waitForPanelIdle()
 
@@ -106,6 +108,8 @@ export async function runJobInPanel(payload: Pick<JobRunPayload, 'job' | 'initIm
       ...(run.result?.checkpoint ? { checkpoint: run.result.checkpoint } : {}),
       warnings: [...built.notes, ...(run.result?.warnings ?? [])],
       durationMs: run.durationMs ?? 0,
+      // A restart cut the batch short: the job folder generates the rest once ComfyUI is back.
+      ...(outcome.incomplete ? { incomplete: outcome.incomplete } : {}),
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }

@@ -120,7 +120,7 @@ interface GenerationErrorProps {
   /** Retry waits for ComfyUI: the button is disabled until it is back. */
   retryDisabled?: boolean
   /** The failed run came from the job folder, which does its own retry. */
-  failedJob?: { id: string; attempt: number } | null
+  failedJob?: { id: string; attempt: number; partial?: boolean } | null
 }
 
 function errorTitle(error: string, errorCode: StudioErrorCode | null | undefined): string {
@@ -147,9 +147,13 @@ export const GenerationError: FC<GenerationErrorProps> = ({ error, errorCode, on
           {showHint && <p className="mt-1 text-red-200/80">{OUT_OF_MEMORY_HINT}</p>}
           {failedJob && (restarted || errorCode === 'comfy-offline') && (
             <p className="mt-1 text-red-200/80">
-              {failedJob.attempt < 2
-                ? `Job ${failedJob.id} runs again automatically once ComfyUI is back.`
-                : `Job ${failedJob.id} failed after its automatic retry. It is in jobs\\failed.`}
+              {failedJob.partial
+                ? failedJob.attempt < 2
+                  ? `Job ${failedJob.id} generates the missing images once ComfyUI is back.`
+                  : `Job ${failedJob.id} finished with the images it has. Its result.json lists what is missing.`
+                : failedJob.attempt < 2
+                  ? `Job ${failedJob.id} runs again automatically once ComfyUI is back.`
+                  : `Job ${failedJob.id} failed after its automatic retry. It is in jobs\\failed.`}
             </p>
           )}
           {onRetry && (

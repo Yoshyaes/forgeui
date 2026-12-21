@@ -29,10 +29,18 @@ export interface WanVideoOptions {
   initImageFilename?: string    // image-to-video only: filename in ComfyUI uploads
   modelName?: string
   vaeName?: string
+  clipVisionName?: string       // image-to-video only: a file in models/clip_vision (ViT-H/14)
   t5Name?: string
   teaCache?: boolean
   teaCacheThreshold?: number
   blocksToSwap?: number         // for VRAM management (default 20)
+  /**
+   * WanVideoSampler force_offload (default true). When true the sampler moves the GPU part of
+   * the model back to system RAM after the last step, which needs ~8 GB of free RAM at that
+   * moment; on a 32 GB machine that crashed ComfyUI (see VideoGenerationService's
+   * WAN_SAFE_DEFAULTS, which turns it off and frees memory via POST /free instead).
+   */
+  offloadAfterSampling?: boolean
   loras?: WanLoraConfig[]       // chained onto the diffusion model before sampling
   enableVaeTiling?: boolean     // required at 720p+ to avoid VRAM OOM during decode
   cameraMoves?: CameraMove[]    // only honored when numFrames === 81 — see CameraControlWorkflow.ts
@@ -67,7 +75,10 @@ export interface WanVideoOptions {
   oviNegativePrompt?: string    // optional, distinct from the video's negative prompt (e.g. "robotic, muffled, echo, distorted")
 }
 
-// Actual node class_type names from ComfyUI-WanVideoWrapper
+/** CLIP vision model for Wan I2V; ViT-H/14, the same weights Wan 2.1 was trained with. */
+export const WAN_DEFAULT_CLIP_VISION = 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors'
+
+// Actual node class_type names from ComfyUI-WanVideoWrapper (plus ComfyUI's own CLIPVisionLoader)
 export const WAN_NODES = {
   modelLoader: 'WanVideoModelLoader',
   vaeLoader: 'WanVideoVAELoader',
@@ -78,7 +89,8 @@ export const WAN_NODES = {
   decode: 'WanVideoDecode',
   blockSwap: 'WanVideoBlockSwap',
   i2vEncode: 'WanVideoImageToVideoEncode',
-  clipVisionLoader: 'LoadWanVideoClipTextEncoder',
+  clipVisionLoader: 'CLIPVisionLoader',
+  clipVisionEncode: 'WanVideoClipVisionEncode',
   videoOutput: 'VHS_VideoCombine',
   loadVideo: 'VHS_LoadVideo',
   vaceEncode: 'WanVideoVACEEncode',
@@ -298,6 +310,7 @@ export function createWanT2VWorkflow(
     vaeName = 'Wan2_1_VAE_bf16.safetensors',
     t5Name = 'umt5-xxl-enc-fp8_e4m3fn.safetensors',
     blocksToSwap = 20,
+    offloadAfterSampling = true,
     loras,
     enableVaeTiling = false,
     cameraMoves,
@@ -381,7 +394,7 @@ export function createWanT2VWorkflow(
         cfg,
         shift,
         seed,
-        force_offload: true,
+        force_offload: offloadAfterSampling,
         scheduler: 'unipc',
         riflex_freq_index: 0,
       },
@@ -492,9 +505,11 @@ export function createWanI2VWorkflow(
     seed = Math.floor(Math.random() * 2147483647),
     initImageFilename = '',
     modelName = 'Wan2_1-I2V-14B-480P_fp8_e4m3fn.safetensors',
+    clipVisionName = WAN_DEFAULT_CLIP_VISION,
     vaeName = 'Wan2_1_VAE_bf16.safetensors',
     t5Name = 'umt5-xxl-enc-fp8_e4m3fn.safetensors',
     blocksToSwap = 20,
+    offloadAfterSampling = true,
     loras,
     enableVaeTiling = false,
     cameraMoves,
@@ -551,13 +566,13 @@ export function createWanI2VWorkflow(
         precision: 'bf16',
       },
     },
-    // 6. Load CLIP vision encoder (for I2V)
+    // 6. Load CLIP vision (ViT-H/14). ComfyUI's own loader, so ComfyUI manages its memory.
+    //    Wan 2.1's image tower is OpenCLIP ViT-H/14 (laion2B); clip_vision_h and
+    //    open-clip-xlm-roberta-large-vit-huge-14_visual are the same weights.
     '6': {
       class_type: WAN_NODES.clipVisionLoader,
       inputs: {
-        model_name: 'open-clip-xlm-roberta-large-vit-huge-14_visual_fp16.safetensors',
-        precision: 'fp16',
-        load_device: 'offload_device',
+        clip_name: clipVisionName,
       },
     },
     // 7. Load init image
@@ -567,14 +582,15 @@ export function createWanI2VWorkflow(
         image: initImageFilename,
       },
     },
-    // 8. Encode image for I2V
+    // 8. Encode image for I2V. Since the WanVideoWrapper update of 2026, this node no
+    //    longer takes the model or the CLIP vision model: the CLIP encode is its own node
+    //    (12, below) wired into clip_embeds, and the image goes in as start_image.
     '8': {
       class_type: WAN_NODES.i2vEncode,
       inputs: {
-        model: ['4', 0],
-        clip_vision: ['6', 0],
         vae: ['5', 0],
-        image: ['7', 0],
+        clip_embeds: ['12', 0],
+        start_image: ['7', 0],
         width,
         height,
         num_frames: numFrames,
@@ -582,6 +598,9 @@ export function createWanI2VWorkflow(
         start_latent_strength: 1.0,
         end_latent_strength: 1.0,
         force_offload: true,
+        // Only matters with an end image; the plain 14B I2V model is not a Fun/FLF2V model.
+        fun_or_fl2v_model: false,
+        tiled_vae: enableVaeTiling,
       },
     },
     // 9. Sample video
@@ -595,7 +614,7 @@ export function createWanI2VWorkflow(
         cfg,
         shift,
         seed,
-        force_offload: true,
+        force_offload: offloadAfterSampling,
         scheduler: 'unipc',
         riflex_freq_index: 0,
       },
@@ -628,15 +647,29 @@ export function createWanI2VWorkflow(
     },
   }
 
-  // LoRAs (if any) are appended after node '11' and plugged into the model loader's
+  // 12. CLIP vision encode of the init image, feeding node 8's clip_embeds.
+  nodes['12'] = {
+    class_type: WAN_NODES.clipVisionEncode,
+    inputs: {
+      clip_vision: ['6', 0],
+      image_1: ['7', 0],
+      strength_1: 1.0,
+      strength_2: 1.0,
+      crop: 'center',
+      combine_embeds: 'average',
+      force_offload: true,
+    },
+  }
+
+  // LoRAs (if any) are appended after node '12' and plugged into the model loader's
   // `lora` input, so the base graph is unchanged when unused.
-  const loraStack = buildLoraStack(nodes, 12, loras)
+  const loraStack = buildLoraStack(nodes, 13, loras)
   if (loraStack) nodes['4'].inputs.lora = loraStack
 
   // Camera control patches the sampler's model only — the i2v image encode step (node
   // '8') doesn't run denoising/attention, so it has no use for the trajectory patch.
   // Only wired in at numFrames === 81 — see CameraControlWorkflow.ts for why.
-  const nextId = 12 + (loras?.length ?? 0)
+  const nextId = 13 + (loras?.length ?? 0)
   const modelForSampler = numFrames === CAMERA_CONTROL_FRAME_COUNT
     ? appendCameraControl(nodes, String(nextId), ['4', 0], cameraMoves, width, height, numFrames)
     : ['4', 0] as [string, number]

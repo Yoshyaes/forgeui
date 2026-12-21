@@ -6,7 +6,7 @@
  * here means switching tabs neither loses the batch nor skips saving it to the gallery.
  */
 import { create } from 'zustand'
-import type { StudioErrorCode, StudioGenerateRequest, StudioGenerateResult, StudioImage, StudioQuality } from '../../../../shared/studio'
+import type { StudioErrorCode, StudioGenerateRequest, StudioGenerateResult, StudioImage, StudioIncomplete, StudioQuality } from '../../../../shared/studio'
 import type { GenerationProgress } from '../../../types/global'
 import { getStudioStyle } from '../../../../services/ai/StudioStyles'
 import { useGalleryStore } from '../../../stores/galleryStore'
@@ -39,6 +39,8 @@ export interface StudioRun {
   durationMs?: number
   /** Set when the run came from the job folder. */
   jobId?: string
+  /** The logical run this belongs to; a retry after a restart shares it. Not part of `request`. */
+  resumeKey?: string
 }
 
 export interface GenerateOptions {
@@ -59,6 +61,15 @@ export interface GenerateOutcome {
   error?: string
   errorCode?: StudioErrorCode
   cancelled?: boolean
+  /** A ComfyUI restart cut the batch short: `run` has the images that came back. */
+  incomplete?: StudioIncomplete
+}
+
+/** A job-folder run that ComfyUI going away cut off. `partial`: some images came back, the rest are missing. */
+export interface FailedJob {
+  id: string
+  attempt: number
+  partial?: boolean
 }
 
 /** Errors the user can fix by running the same request again once ComfyUI is back. */
@@ -84,7 +95,7 @@ interface StudioSessionState {
   /** The request behind a failure that Retry can run again; null when Retry does not apply. */
   retryRequest: StudioGenerateRequest | null
   /** Set when the failed run came from the job folder: the job folder retries it, not the panel. */
-  failedJob: { id: string; attempt: number } | null
+  failedJob: FailedJob | null
   /** When the running generation started loading a model; null outside a loading phase. */
   loadingSince: number | null
   notice: string | null
@@ -116,7 +127,7 @@ const initialState = {
   error: null as string | null,
   errorCode: null as StudioErrorCode | null,
   retryRequest: null as StudioGenerateRequest | null,
-  failedJob: null as { id: string; attempt: number } | null,
+  failedJob: null as FailedJob | null,
   loadingSince: null as number | null,
   notice: null as string | null,
 }
@@ -186,6 +197,35 @@ export const useStudioSession = create<StudioSessionState>((set, get) => {
       console.error('[Generate] Failed to save image to gallery:', err)
     }
     setSaveState(runId, index, saved ? 'saved' : 'unsaved', saved)
+  }
+
+  /** Caches a saved image whose download failed (ComfyUI was down), and records where it went. */
+  const recacheOne = async (runId: string, index: number) => {
+    const image = get().runs.find(r => r.id === runId)?.images[index]
+    if (!image?.galleryId || image.localPath || image.saveState !== 'saved') return
+    try {
+      const cached = await window.forgeAPI?.gallery?.cacheImage?.(image.url, image.galleryId)
+      if (!cached?.localPath) return
+      await useGalleryStore.getState().updateImage(image.galleryId, { localPath: cached.localPath, thumbnailPath: cached.thumbnailPath })
+      setSaveState(runId, index, 'saved', { id: image.galleryId, localPath: cached.localPath })
+    } catch (err) {
+      console.error('[Generate] Failed to cache an earlier image:', err)
+    }
+  }
+
+  /**
+   * An image that finished just before ComfyUI restarted could not be downloaded while it was
+   * down: the gallery record has no local copy (or the save failed). Once a retry of the same
+   * run has come back, ComfyUI is up again, so finish those saves.
+   */
+  const saveEarlierImages = async (exceptRunId: string, resumeKey: string) => {
+    for (const earlier of get().runs) {
+      if (earlier.id === exceptRunId || earlier.resumeKey !== resumeKey) continue
+      for (let i = 0; i < earlier.images.length; i++) {
+        if (earlier.images[i].saveState === 'unsaved') await saveOne(earlier.id, i)
+        else await recacheOne(earlier.id, i)
+      }
+    }
   }
 
   const addRun = (run: StudioRun) => set(state => ({ runs: [run, ...state.runs].slice(0, MAX_RUNS) }))
@@ -259,11 +299,25 @@ export const useStudioSession = create<StudioSessionState>((set, get) => {
           images: images.map(img => ({ url: img.url, seed: img.seed, width: img.width, height: img.height, saveState: 'unsaved' as SaveState })),
           durationMs: Date.now() - startedAt,
           ...(options.jobId ? { jobId: options.jobId } : {}),
+          resumeKey,
         }
         addRun(run)
-        if (stillActive) set({ isGenerating: false, startedAt: null, activeToken: 0, activeRequest: null, progress: null, loadingSince: null })
+        // A restart cut the batch short: keep what came back and offer the rest. Retry (or the
+        // job's automatic retry) reuses the resume key, so only the missing images are generated.
+        const incomplete = result.incomplete
+        const partial = incomplete
+          ? {
+              error: `${incomplete.missing} of ${incomplete.total} images are missing.${options.jobId ? '' : ' Retry generates only those.'}`,
+              errorCode: incomplete.errorCode,
+              retryRequest: options.jobId ? null : { ...request, resumeKey },
+              failedJob: options.jobId ? { id: options.jobId, attempt: options.jobAttempt ?? 1, partial: true } : null,
+            }
+          : {}
+        if (stillActive) set({ isGenerating: false, startedAt: null, activeToken: 0, activeRequest: null, progress: null, loadingSince: null, ...partial })
         for (let i = 0; i < run.images.length; i++) await saveOne(run.id, i)
-        return { run: get().runs.find(r => r.id === run.id) ?? run }
+        // ComfyUI is back: finish saving images of this run's earlier tries.
+        if (request.resumeKey || (options.jobAttempt ?? 1) > 1) await saveEarlierImages(run.id, resumeKey)
+        return { run: get().runs.find(r => r.id === run.id) ?? run, ...(incomplete ? { incomplete } : {}) }
       }
 
       const error = result?.error || 'ComfyUI produced no image.'

@@ -79,4 +79,21 @@ describe('sanitizeOutcome', () => {
     expect(sanitizeOutcome({ ok: false, error: 'x', errorCode: 'rm -rf' })).toEqual({ ok: false, error: 'x' })
     expect(sanitizeOutcome({ ok: false, error: 'x', errorCode: { toString: () => 'out-of-memory' } })).toEqual({ ok: false, error: 'x' })
   })
+  it('keeps a well-formed "batch cut short" note and drops a malformed one', () => {
+    const base = { ok: true, images: [{ url: 'data:image/png;base64,AA==', width: 8, height: 8 }], prompt: 'p', warnings: [], durationMs: 1 }
+    expect(sanitizeOutcome({ ...base, incomplete: { missing: 2, total: 4, errorCode: 'comfy-restarted', extra: 'x' } })).toMatchObject({
+      incomplete: { missing: 2, total: 4, errorCode: 'comfy-restarted' },
+    })
+    expect((sanitizeOutcome({ ...base, incomplete: { missing: 2, total: 4, errorCode: 'comfy-restarted', extra: 'x' } }) as any).incomplete).not.toHaveProperty('extra')
+    for (const bad of [
+      { missing: 0, total: 4, errorCode: 'comfy-restarted' },
+      { missing: 5, total: 4, errorCode: 'comfy-restarted' },
+      { missing: 1.5, total: 4, errorCode: 'comfy-restarted' },
+      { missing: 2, total: 4, errorCode: 'out-of-memory' },
+      { missing: '2', total: 4, errorCode: 'comfy-restarted' },
+      'incomplete',
+    ]) {
+      expect(sanitizeOutcome({ ...base, incomplete: bad })).not.toHaveProperty('incomplete')
+    }
+  })
 })

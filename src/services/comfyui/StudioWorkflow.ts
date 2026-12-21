@@ -9,10 +9,13 @@
  *   - sdxl-lightning  CheckpointLoaderSimple (few-step distilled)
  *
  * Optional stages, in execution order:
- *   LoRA chain -> PAG -> base sample (txt2img or img2img) -> hires-fix second pass
- *   -> seamless-tile seam healing -> model upscale -> final resize -> SaveImage
+ *   LoRA chain -> IP-Adapter reference -> PAG -> base sample (txt2img or img2img)
+ *   -> hires-fix second pass -> seamless-tile seam healing -> model upscale -> final resize
+ *   -> SaveImage
  *
- * Only core ComfyUI nodes are used, plus the core `PerturbedAttentionGuidance` node.
+ * Only core ComfyUI nodes are used, plus the core `PerturbedAttentionGuidance` node. The one
+ * exception is the reference stage, which needs the ComfyUI_IPAdapter_plus custom nodes
+ * (the engine only plans it when they are installed).
  * Every image leaves through a single SaveImage node whose id is STUDIO_SAVE_NODE_ID.
  */
 import type { StudioLora, StudioModelFamily } from '../../shared/studio'
@@ -54,6 +57,12 @@ export interface StudioWorkflowSpec {
   /** img2img source: a filename in ComfyUI's input dir. */
   initImage?: { filename: string; denoise: number }
 
+  /**
+   * Identity reference (IP-Adapter Plus nodes): patches the model every pass samples with, so
+   * all images keep the reference's subject. SDXL families only.
+   */
+  reference?: StudioReferenceSpec
+
   /** Second pass at higher resolution. */
   hires?: {
     scale: number
@@ -79,6 +88,20 @@ export interface StudioWorkflowSpec {
   outputSize?: { width: number; height: number }
 
   filenamePrefix?: string
+}
+
+export interface StudioReferenceSpec {
+  /** A filename in ComfyUI's input dir. */
+  filename: string
+  /** File in models/ipadapter, e.g. ip-adapter-plus-face_sdxl_vit-h.safetensors. */
+  ipadapter: string
+  /** File in models/clip_vision matching the adapter (ViT-H for the *_vit-h adapters). */
+  clipVision: string
+  weight: number
+  /** IPAdapterAdvanced weight_type, e.g. 'linear'. */
+  weightType: string
+  startAt: number
+  endAt: number
 }
 
 export interface StudioWorkflowBuild {
@@ -172,6 +195,31 @@ function buildModelStack(g: Graph, spec: StudioWorkflowSpec): ModelStack {
   }
 
   return { model, clip, vae }
+}
+
+/**
+ * IP-Adapter identity reference. The reference is cropped to a centred square for CLIP vision
+ * (a head-and-shoulders portrait keeps the face), encoded, and applied to the model.
+ */
+function applyReference(g: Graph, model: Ref, ref: StudioReferenceSpec): Ref {
+  const loaded = g.add('ref_load', 'LoadImage', { image: ref.filename })
+  const prepped = g.add('ref_prep', 'PrepImageForClipVision', {
+    image: loaded, interpolation: 'LANCZOS', crop_position: 'center', sharpening: 0,
+  })
+  const ipadapter = g.add('ref_ipadapter', 'IPAdapterModelLoader', { ipadapter_file: ref.ipadapter })
+  const clipVision = g.add('ref_clip_vision', 'CLIPVisionLoader', { clip_name: ref.clipVision })
+  return g.add('ref_apply', 'IPAdapterAdvanced', {
+    model,
+    ipadapter,
+    image: prepped,
+    clip_vision: clipVision,
+    weight: ref.weight,
+    weight_type: ref.weightType,
+    combine_embeds: 'concat',
+    start_at: ref.startAt,
+    end_at: ref.endAt,
+    embeds_scaling: 'V only',
+  })
 }
 
 /** Shift FLUX's noise schedule for the resolution being sampled. */
@@ -314,7 +362,11 @@ export function buildStudioWorkflow(spec: StudioWorkflowSpec): StudioWorkflowBui
   const g = new Graph()
   const flux = isFlux(spec.family)
   const batchSize = Math.max(1, Math.round(spec.batchSize ?? 1))
-  const { model: baseModel, clip, vae } = buildModelStack(g, spec)
+  const stack = buildModelStack(g, spec)
+  const { clip, vae } = stack
+  if (spec.reference && flux) throw new Error('StudioWorkflow: an IP-Adapter reference needs an SDXL-family model, not FLUX')
+  // The reference patches the model before PAG, so the base, hires and seam passes all keep it.
+  const baseModel = spec.reference ? applyReference(g, stack.model, spec.reference) : stack.model
 
   // --- Conditioning -------------------------------------------------------
   let positive = g.add('positive', 'CLIPTextEncode', { text: spec.positive, clip })

@@ -91,7 +91,24 @@ export interface StudioGenerateRequest {
    * denoise 0..1 (lower = closer to the source).
    */
   initImage?: { image: string; denoise?: number }
+
+  /**
+   * Identity reference, applied with IP-Adapter: every image keeps the look of this image's
+   * subject while the prompt decides pose, expression, framing and setting. A data URL, or a
+   * filename already uploaded to ComfyUI's input dir. SDXL families only (not FLUX).
+   *   weight  0.05..1.5, default 0.7. Higher holds the likeness harder but copies the
+   *           reference's pose and expression more.
+   *   start, end  the part of sampling (0..1) the reference steers, default 0.2..0.65. The
+   *           prompt alone sets the pose in the first steps and the expression and fine detail
+   *           in the last ones; 0..1 holds the likeness hardest but freezes the reference's
+   *           expression on every image.
+   *   focus   'face' (default) uses the face model; 'subject' the general model, which also
+   *           carries clothes and colours but holds a face less tightly.
+   */
+  reference?: { image: string; weight?: number; start?: number; end?: number; focus?: StudioReferenceFocus }
 }
+
+export type StudioReferenceFocus = 'face' | 'subject'
 
 export interface StudioImage {
   /** ComfyUI /view URL of the output image. */
@@ -128,6 +145,17 @@ export interface StudioGenerateResult {
   error?: string
   /** What kind of failure `error` is, when the engine can tell. */
   errorCode?: StudioErrorCode
+  /**
+   * A ComfyUI restart cut the batch short: the images returned are real, but `missing` of the
+   * batch's `total` were lost. The same request with the same resumeKey generates only those.
+   */
+  incomplete?: StudioIncomplete
+}
+
+export interface StudioIncomplete {
+  missing: number
+  total: number
+  errorCode: 'comfy-restarted'
 }
 
 /**

@@ -358,8 +358,11 @@ export const VideoGenerator: FC = () => {
         setLastVideo(summary)
         setActiveSubTab('generate')
       } else if (lastProgressError) {
-        const oom = /out of memory|cuda|oom|alloc|vram/i.test(lastProgressError)
-        setError(oom
+        // A ComfyUI crash/restart, a node-schema mismatch or a validation error already says
+        // what happened and what to do; only a raw execution error gets the VRAM hint.
+        const explained = /^(ComfyUI restarted|ForgeUI's .* does not match|Could not (reach|upload))/.test(lastProgressError)
+        const oom = !explained && /out of memory|cuda|oom|alloc|vram/i.test(lastProgressError)
+        setError(explained ? lastProgressError : oom
           ? `Video generation ran out of GPU memory (VRAM):\n${lastProgressError}\n\nClose other GPU apps (e.g. Ollama), lower resolution/frames, or use a lighter model.`
           : `Video generation failed:\n${lastProgressError}`)
       } else {

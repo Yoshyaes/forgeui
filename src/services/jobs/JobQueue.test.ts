@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ensureJobFolders, isComfyRestartError, jobPaths, JobQueue, sniffImageType, type JobPaths } from './JobQueue'
+import { ensureJobFolders, isComfyRestartError, isLocalComfyViewUrl, jobPaths, JobQueue, mergeAttempts, sniffImageType, type JobPaths } from './JobQueue'
 import { JOB_README_MARKER } from './jobReadme'
-import type { JobFolderStatus, JobRunOutcome, JobRunPayload } from '../../shared/jobs'
+import { validateJob } from './jobSchema'
+import type { JobFolderStatus, JobRunOutcome, JobRunPayload, VideoJobOutcome, VideoJobSpec } from '../../shared/jobs'
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
@@ -105,6 +106,15 @@ describe('job folders', () => {
     expect(readme).toContain('"id": "castle-dawn-01"')
     expect(readme).toContain('`character-sprite`')
     expect(readme).toContain('`pixel-16bit`')
+  })
+
+  it('documents the reference fields, and every example job in the README is one the validator accepts', () => {
+    const readme = fs.readFileSync(path.join(paths.root, 'README.md'), 'utf8')
+    for (const key of ['referenceImagePath', 'referenceWeight', 'referenceStart', 'referenceEnd', 'referenceFocus']) expect(readme).toContain(`\`${key}\``)
+    const examples = [...readme.matchAll(/```json\n([\s\S]*?)\n```/g)].map(m => JSON.parse(m[1]))
+    expect(examples.length).toBeGreaterThanOrEqual(6)
+    expect(examples.some(e => e.referenceImagePath)).toBe(true)
+    for (const example of examples) expect(validateJob(example)).toMatchObject({ ok: true })
   })
 
   it('leaves a README alone once the marker line is removed', () => {
@@ -327,6 +337,37 @@ describe('JobQueue: init images go through the allowed-folder guard', () => {
   })
 })
 
+describe('JobQueue: reference images go through the same guard', () => {
+  it('reads a reference image inside the jobs folder and sends it with the job', async () => {
+    fs.mkdirSync(path.join(paths.root, 'inputs'))
+    fs.writeFileSync(path.join(paths.root, 'inputs', 'ingrid.png'), PNG)
+    writeJob('a.json', job({ model: 'sdxl', referenceImagePath: 'inputs/ingrid.png', referenceWeight: 0.6 }))
+    await queue.drain()
+    expect(run.mock.calls[0][0].referenceImageDataUrl).toBe(`data:image/png;base64,${PNG.toString('base64')}`)
+    expect(run.mock.calls[0][0].initImageDataUrl).toBeUndefined()
+    expect(run.mock.calls[0][0].job).toMatchObject({ referenceImagePath: 'inputs/ingrid.png', referenceWeight: 0.6 })
+  })
+
+  it('fails the job, naming referenceImagePath, for a file outside the allowed folders', async () => {
+    fs.writeFileSync(path.join(outside, 'secret.png'), PNG)
+    const readSpy = vi.spyOn(fs, 'readFileSync')
+    writeJob('a.json', job({ referenceImagePath: path.join(outside, 'secret.png') }))
+    await queue.drain()
+    const reads = readSpy.mock.calls.map(c => String(c[0]))
+    readSpy.mockRestore()
+    expect(reads.some(r => r.includes('secret.png'))).toBe(false)
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/referenceImagePath must be inside/)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('fails the job when the reference is missing', async () => {
+    writeJob('a.json', job({ referenceImagePath: 'nope.png' }))
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toMatch(/referenceImagePath: "nope.png" does not exist/)
+    expect(run).not.toHaveBeenCalled()
+  })
+})
+
 describe('JobQueue: output files', () => {
   it('writes a processed image the gallery could not cache from its PNG data URL', async () => {
     run.mockResolvedValue({ ...(ok() as Extract<JobRunOutcome, { ok: true }>), images: [{ url: `data:image/png;base64,${PNG.toString('base64')}`, width: 1, height: 1 }] })
@@ -457,6 +498,146 @@ describe('JobQueue: ComfyUI restarts', () => {
   })
 })
 
+describe('isLocalComfyViewUrl', () => {
+  it('accepts only http /view URLs on this machine', () => {
+    expect(isLocalComfyViewUrl('http://127.0.0.1:8000/view?filename=a.png&type=output')).toBe(true)
+    expect(isLocalComfyViewUrl('http://localhost:8188/view?filename=a.png')).toBe(true)
+    expect(isLocalComfyViewUrl('http://[::1]:8000/view?filename=a.png')).toBe(true)
+    expect(isLocalComfyViewUrl('https://127.0.0.1:8000/view?filename=a.png')).toBe(false)
+    expect(isLocalComfyViewUrl('http://192.168.1.5:8000/view?filename=a.png')).toBe(false)
+    expect(isLocalComfyViewUrl('http://127.0.0.1.example.com/view?filename=a.png')).toBe(false)
+    expect(isLocalComfyViewUrl('http://user@127.0.0.1:8000/view')).toBe(false)
+    expect(isLocalComfyViewUrl('http://127.0.0.1:8000/api/view')).toBe(false)
+    expect(isLocalComfyViewUrl('file:///C:/view')).toBe(false)
+    expect(isLocalComfyViewUrl('not a url')).toBe(false)
+  })
+})
+
+describe('JobQueue: a restart cuts a batch short', () => {
+  /** Images with the given gallery ids and seeds, as the window reports them. */
+  const imgs = (ids: string[], seeds: number[]) =>
+    ids.map((id, i) => ({ url: `http://127.0.0.1:8000/view?filename=${id}.png`, seed: seeds[i], width: 1344, height: 768, galleryId: id, localPath: galleryFile(id) }))
+  const partial = (ids: string[], seeds: number[], missing: number) =>
+    ok(0, { images: imgs(ids, seeds), warnings: ['note'], durationMs: 1000, incomplete: { missing, total: 4, errorCode: 'comfy-restarted' } })
+
+  it('waits for ComfyUI, generates only the missing images, and writes all four to one done folder', async () => {
+    run
+      .mockResolvedValueOnce(partial(['g0', 'g1'], [100, 101], 2))
+      .mockResolvedValueOnce(ok(0, { images: imgs(['g2', 'g3'], [102, 103]), warnings: ['note'], durationMs: 2000 }))
+    connected.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValue(true)
+    writeJob('a.json', job({ count: 4 }))
+    await queue.drain()
+
+    expect(run.mock.calls.map(c => c[0].attempt)).toEqual([1, 2])
+    expect(statuses.some(s => s.waitingForComfy)).toBe(true)
+    const dir = path.join(paths.done, 'fox-1')
+    const report = readJson(path.join(dir, 'result.json'))
+    expect(report).toMatchObject({ status: 'done', attempts: 2, seeds: [100, 101, 102, 103], galleryIds: ['g0', 'g1', 'g2', 'g3'], durationMs: 3000, warnings: ['note'] })
+    expect(report.missing).toBeUndefined()
+    expect(report.files).toEqual(['fox-1_1.png', 'fox-1_2.png', 'fox-1_3.png', 'fox-1_4.png'])
+    for (const f of report.files) expect(fs.existsSync(path.join(dir, f))).toBe(true)
+  })
+
+  it('keeps the images it has when the retry fails, and says what is missing', async () => {
+    run.mockResolvedValueOnce(partial(['g0'], [100], 3)).mockResolvedValueOnce({ ok: false, error: 'ComfyUI restarted during this job.', errorCode: 'comfy-restarted' })
+    writeJob('a.json', job({ count: 4 }))
+    await queue.drain()
+    const report = readJson(path.join(paths.done, 'fox-1', 'result.json'))
+    expect(report).toMatchObject({ status: 'done', attempts: 2, missing: 3, files: ['fox-1_1.png'] })
+    expect(report.warnings).toEqual([
+      'note',
+      'The 3 missing image(s) could not be generated again: ComfyUI restarted during this job.',
+      '3 of 4 images are missing: ComfyUI restarted during the job.',
+    ])
+    expect(fs.existsSync(path.join(paths.failed, 'fox-1.json'))).toBe(false)
+  })
+
+  it('finishes with what it has when ComfyUI does not come back in time', async () => {
+    queue.dispose()
+    let clock = 0
+    queue = makeQueue({ now: () => clock, sleep: async ms => void (clock += ms), reconnectPollMs: 5000, reconnectTimeoutMs: 60_000 })
+    queue.setWatching(true)
+    run.mockResolvedValueOnce(partial(['g0', 'g1'], [100, 101], 2))
+    connected.mockResolvedValueOnce(true).mockResolvedValue(false)
+    writeJob('a.json', job({ count: 4 }), Date.now())
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(1)
+    const report = readJson(path.join(paths.done, 'fox-1', 'result.json'))
+    expect(report).toMatchObject({ attempts: 1, missing: 2, files: ['fox-1_1.png', 'fox-1_2.png'] })
+    expect(report.warnings).toContain('The 2 missing image(s) were not generated: ComfyUI did not come back within 1 min.')
+  })
+
+  it('a partial batch is never treated as a failure: no third try', async () => {
+    run.mockResolvedValueOnce(partial(['g0'], [100], 3)).mockResolvedValueOnce(partial(['g1'], [101], 2))
+    writeJob('a.json', job({ count: 4 }))
+    await queue.drain()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(readJson(path.join(paths.done, 'fox-1', 'result.json'))).toMatchObject({ attempts: 2, missing: 2, seeds: [100, 101] })
+  })
+
+  it('reads an image the window could not save from ComfyUI once it is back', async () => {
+    // Image 1 finished just before the restart, so the window could not download it for the gallery.
+    const unsaved = { url: 'http://127.0.0.1:8000/view?filename=ForgeUI_00001_.png&subfolder=&type=output', seed: 100, width: 1344, height: 768 }
+    const fetchImage = vi.fn(async () => PNG)
+    queue.dispose()
+    queue = makeQueue({ fetchImage })
+    queue.setWatching(true)
+    run
+      .mockResolvedValueOnce(ok(0, { images: [unsaved], warnings: [], durationMs: 1000, incomplete: { missing: 1, total: 2, errorCode: 'comfy-restarted' } }))
+      .mockResolvedValueOnce(ok(0, { images: imgs(['g1'], [101]), warnings: [], durationMs: 1000 }))
+    writeJob('a.json', job({ count: 2 }))
+    await queue.drain()
+
+    expect(fetchImage).toHaveBeenCalledTimes(1)
+    expect(fetchImage).toHaveBeenCalledWith(unsaved.url)
+    const dir = path.join(paths.done, 'fox-1')
+    const report = readJson(path.join(dir, 'result.json'))
+    expect(report).toMatchObject({ status: 'done', attempts: 2, files: ['fox-1_1.png', 'fox-1_2.png'], galleryIds: [null, 'g1'], warnings: [] })
+    expect(fs.readFileSync(path.join(dir, 'fox-1_1.png')).equals(PNG)).toBe(true)
+  })
+
+  it('reads back only local ComfyUI images, and only PNGs', async () => {
+    const fetchImage = vi.fn(async (url: string) => (url.includes('notpng') ? Buffer.from('<html>') : PNG))
+    queue.dispose()
+    queue = makeQueue({ fetchImage })
+    queue.setWatching(true)
+    const image = (url: string) => ({ url, seed: 1, width: 64, height: 64 })
+    run.mockResolvedValueOnce(
+      ok(0, {
+        images: [image('https://example.com/view?filename=a.png'), image('http://127.0.0.1:8000/upload/a.png'), image('http://127.0.0.1:8000/view?filename=notpng.png')],
+        warnings: [],
+      })
+    )
+    writeJob('a.json', job({ count: 3 }))
+    await queue.drain()
+
+    expect(fetchImage.mock.calls.map(c => c[0])).toEqual(['http://127.0.0.1:8000/view?filename=notpng.png'])
+    expect(fs.existsSync(path.join(paths.done, 'fox-1'))).toBe(true)
+    expect(fs.readdirSync(path.join(paths.done, 'fox-1')).filter(f => f.endsWith('.png'))).toEqual([])
+    expect(readJson(path.join(paths.failed, 'fox-1.json')).error).toContain('none could be written')
+  })
+
+  it('does not read back an image the gallery already has', async () => {
+    const fetchImage = vi.fn(async () => PNG)
+    queue.dispose()
+    queue = makeQueue({ fetchImage })
+    queue.setWatching(true)
+    run.mockResolvedValueOnce(ok(2))
+    writeJob('a.json', job({ count: 2 }))
+    await queue.drain()
+    expect(fetchImage).not.toHaveBeenCalled()
+  })
+
+  it('mergeAttempts adds the second attempt to the first', () => {
+    const first = partial(['g0', 'g1'], [100, 101], 2) as Extract<JobRunOutcome, { ok: true }>
+    const merged = mergeAttempts(first, ok(0, { images: imgs(['g2', 'g3'], [102, 103]), warnings: ['note', 'other'], durationMs: 5 }))
+    expect(merged.images.map(i => i.seed)).toEqual([100, 101, 102, 103])
+    expect(merged.warnings).toEqual(['note', 'other'])
+    expect(merged.incomplete).toBeUndefined()
+    expect(merged.durationMs).toBe(1005)
+  })
+})
+
 describe('helpers', () => {
   it('recognises errors that mean ComfyUI went away', () => {
     for (const e of ['connect ECONNREFUSED 127.0.0.1:8000', 'fetch failed', 'socket hang up', 'The workflow disappeared from the ComfyUI queue', 'ComfyUI restarted during this job.']) {
@@ -470,5 +651,159 @@ describe('helpers', () => {
     expect(sniffImageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe('image/jpeg')
     expect(sniffImageType(Buffer.from('RIFF....WEBPVP8 ', 'ascii'))).toBe('image/webp')
     expect(sniffImageType(Buffer.from('<svg/>'))).toBeNull()
+  })
+})
+
+describe('video jobs', () => {
+  let videos: string
+  let runVideo: ReturnType<typeof vi.fn<(job: VideoJobSpec, init: string | undefined) => Promise<VideoJobOutcome>>>
+  const videoJob = (over: Record<string, unknown> = {}) => ({
+    kind: 'video',
+    id: 'clip-1',
+    model: 'wan-i2v',
+    prompt: 'slow push in',
+    initImagePath: path.join(images, 'still.png'),
+    ...over,
+  })
+  const videoOk = (over: Partial<Extract<VideoJobOutcome, { ok: true }>> = {}): VideoJobOutcome => {
+    const videoPath = path.join(videos, 'v1.mp4')
+    const posterPath = path.join(videos, 'v1_thumb.png')
+    fs.writeFileSync(videoPath, 'MP4DATA')
+    fs.writeFileSync(posterPath, PNG)
+    return {
+      ok: true,
+      videoPath,
+      posterPath,
+      prompt: 'slow push in',
+      negativePrompt: 'blurry',
+      model: 'wan-i2v',
+      seed: 7,
+      width: 832,
+      height: 480,
+      frames: 49,
+      fps: 16,
+      steps: 25,
+      galleryId: 'v1',
+      warnings: [],
+      durationMs: 900_000,
+      ...over,
+    }
+  }
+
+  beforeEach(() => {
+    videos = path.join(tmp, 'userData', 'videos')
+    fs.mkdirSync(videos, { recursive: true })
+    fs.writeFileSync(path.join(images, 'still.png'), PNG)
+    runVideo = vi.fn(async () => videoOk())
+    queue.dispose()
+    queue = makeQueue({ runVideo, videoRoots: [videos] })
+    queue.setWatching(true)
+  })
+
+  it('runs a video job through runVideo (not the image runner) with the init image and defaults', async () => {
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(run).not.toHaveBeenCalled()
+    expect(runVideo).toHaveBeenCalledTimes(1)
+    const [spec, init] = runVideo.mock.calls[0]
+    expect(spec).toMatchObject({ kind: 'video', model: 'wan-i2v', width: 832, height: 480, frames: 49, fps: 16, steps: 25 })
+    expect(init).toMatch(/^data:image\/png;base64,/)
+  })
+
+  it('writes the MP4, the poster PNG, result.json and the job file into done\\<id>\\', async () => {
+    writeJob('clip.json', videoJob({ outName: 'menu-loop' }))
+    await queue.drain()
+    const dir = path.join(paths.done, 'clip-1')
+    expect(fs.readdirSync(dir).sort()).toEqual(['clip.json', 'menu-loop.mp4', 'menu-loop_poster.png', 'result.json'])
+    expect(fs.readFileSync(path.join(dir, 'menu-loop.mp4'), 'utf8')).toBe('MP4DATA')
+    const result = readJson(path.join(dir, 'result.json'))
+    expect(result).toMatchObject({
+      id: 'clip-1',
+      kind: 'video',
+      status: 'done',
+      model: 'wan-i2v',
+      seed: 7,
+      size: { width: 832, height: 480 },
+      frames: 49,
+      fps: 16,
+      seconds: 3.06,
+      attempts: 1,
+      galleryId: 'v1',
+      files: ['menu-loop.mp4', 'menu-loop_poster.png'],
+    })
+    expect(inbox()).toEqual([])
+  })
+
+  it('notes a missing poster instead of failing', async () => {
+    runVideo.mockImplementation(async () => videoOk({ posterPath: undefined }))
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    const result = readJson(path.join(paths.done, 'clip-1', 'result.json'))
+    expect(result.files).toEqual(['clip-1.mp4'])
+    expect(result.warnings.join(' ')).toMatch(/No poster image/)
+  })
+
+  it('does not copy a video from outside the video folder', async () => {
+    const stray = path.join(outside, 'x.mp4')
+    fs.writeFileSync(stray, 'x')
+    runVideo.mockImplementation(async () => videoOk({ videoPath: stray }))
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    const failed = readJson(path.join(paths.failed, 'clip-1.json'))
+    expect(failed.error).toMatch(/could not be written/)
+  })
+
+  it('fails unknown keys before anything runs', async () => {
+    writeJob('clip.json', videoJob({ blocks_to_swap: 30 }))
+    await queue.drain()
+    expect(runVideo).not.toHaveBeenCalled()
+    expect(readJson(path.join(paths.failed, 'clip-1.json')).error).toMatch(/Unknown key for a video job: "blocks_to_swap"/)
+  })
+
+  it('does not run a video again after ComfyUI restarted mid-run, and says why', async () => {
+    runVideo.mockImplementation(async () => ({ ok: false, error: 'ComfyUI restarted during this job. It stopped while making this video.', errorCode: 'comfy-restarted' }))
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(runVideo).toHaveBeenCalledTimes(1)
+    const failed = readJson(path.join(paths.failed, 'clip-1.json'))
+    expect(failed).toMatchObject({ errorCode: 'comfy-restarted', attempts: 1 })
+    expect(failed.error).toMatch(/ComfyUI restarted during this job/)
+    expect(inbox()).toEqual([])
+  })
+
+  it('tries once more when ComfyUI could not be reached before the video started', async () => {
+    runVideo
+      .mockImplementationOnce(async () => ({ ok: false, error: 'Could not reach ComfyUI', errorCode: 'comfy-offline' }))
+      .mockImplementationOnce(async () => videoOk())
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(runVideo).toHaveBeenCalledTimes(2)
+    expect(readJson(path.join(paths.done, 'clip-1', 'result.json')).attempts).toBe(2)
+  })
+
+  it('fails with a clear message when this ForgeUI has no video runner', async () => {
+    queue.dispose()
+    queue = makeQueue()
+    queue.setWatching(true)
+    writeJob('clip.json', videoJob())
+    await queue.drain()
+    expect(readJson(path.join(paths.failed, 'clip-1.json')).error).toBe('This ForgeUI cannot run video jobs.')
+  })
+
+  it('runs image and video jobs one at a time, oldest first', async () => {
+    const order: string[] = []
+    run.mockImplementation(async () => {
+      order.push('image')
+      return ok()
+    })
+    runVideo.mockImplementation(async () => {
+      order.push('video')
+      return videoOk()
+    })
+    const t = Date.now() - 10_000
+    writeJob('a.json', videoJob(), t)
+    writeJob('b.json', job(), t + 1000)
+    await queue.drain()
+    expect(order).toEqual(['video', 'image'])
   })
 })

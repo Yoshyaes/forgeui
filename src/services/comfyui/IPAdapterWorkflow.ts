@@ -5,6 +5,14 @@
 
 export type IPAdapterWeightType = 'standard' | 'style_transfer' | 'composition' | 'strong_style'
 
+/** ForgeUI's weight types as IPAdapterAdvanced names them. */
+export const IPADAPTER_NODE_WEIGHT_TYPE: Record<IPAdapterWeightType, string> = {
+  standard: 'linear',
+  style_transfer: 'style transfer',
+  composition: 'composition',
+  strong_style: 'strong style transfer',
+}
+
 export interface IPAdapterConfig {
   model: string  // e.g., 'ip-adapter-plus_sdxl_vit-h.safetensors'
   clipVisionModel?: string  // e.g., 'CLIP-ViT-H-14.safetensors'
@@ -129,16 +137,19 @@ export function createIPAdapterWorkflow(
       },
       // Apply IP-Adapter
       '6': {
-        class_type: 'IPAdapterApply',
+        // IPAdapterApply was removed from ComfyUI_IPAdapter_plus (v2); IPAdapterAdvanced replaces it.
+        class_type: 'IPAdapterAdvanced',
         inputs: {
           model: ['1', 0],
           ipadapter: ['4', 0],
           image: ['2', 0],
           clip_vision: ['3', 0],
           weight: weight,
-          weight_type: weightType,
+          weight_type: IPADAPTER_NODE_WEIGHT_TYPE[weightType] ?? 'linear',
+          combine_embeds: 'concat',
           start_at: startAt,
           end_at: endAt,
+          embeds_scaling: 'V only',
         },
       },
       // Encode positive prompt
@@ -292,16 +303,18 @@ export function createIPAdapterControlNetWorkflow(
       },
       // Apply IP-Adapter
       '8': {
-        class_type: 'IPAdapterApply',
+        class_type: 'IPAdapterAdvanced',
         inputs: {
           model: ['1', 0],
           ipadapter: ['5', 0],
           image: ['2', 0],
           clip_vision: ['4', 0],
           weight: weight,
-          weight_type: 'standard',
+          weight_type: 'linear',
+          combine_embeds: 'concat',
           start_at: 0.0,
           end_at: 1.0,
+          embeds_scaling: 'V only',
         },
       },
       // Encode prompts

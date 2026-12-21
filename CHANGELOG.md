@@ -6,8 +6,47 @@
 
 - When a `gameAsset` job leaves out `aspectRatio`, use the asset type's own shape.
 - Write the atlas JSON next to sprite sheet PNGs.
-- Retry the missing images when a restart cuts a batch short. Today a batch that lost some
-  images to a restart counts as a success with fewer images, and is not retried.
+
+### Video path: Wan I2V fix, node-schema check, video jobs
+
+**Fixed**
+
+- Wan 2.1 image-to-video works again with the current ComfyUI-WanVideoWrapper.
+  `WanVideoImageToVideoEncode` no longer takes `model`, `clip_vision` or `image`, so ComfyUI
+  failed with "process() got an unexpected keyword argument 'model'". The image now goes
+  through ComfyUI's `CLIPVisionLoader` (`CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors`) and
+  `WanVideoClipVisionEncode` into `clip_embeds`, and into `start_image`.
+- A Wan run no longer crashes ComfyUI at the end of sampling. On 2026-12-13 an 81-frame run
+  finished all 25 steps. ComfyUI then died with "Windows fatal exception: access violation"
+  (torch `c10.dll`, 0xc0000005) in `offload_transformer`. At that point the sampler was
+  moving the GPU half of the 14B model (about 8 GB) back into RAM, and Windows logged
+  "Virtual Memory Minimum Too Low" in the same second. Wan runs now:
+  - keep the model on the GPU after sampling (`force_offload` off on the sampler);
+  - wait until ComfyUI has nothing else queued, then call `POST /free` so models that
+    earlier jobs left loaded (FLUX and its pinned RAM) are released;
+  - call `POST /free` again afterwards;
+  - always use tiled VAE (encode and decode) and block swap 20.
+- A ComfyUI crash or restart during a video now ends with "ComfyUI restarted during this
+  job..." instead of polling for 4 to 15 minutes and then reporting "timed out or failed".
+  The video is not run again automatically.
+
+**Added**
+
+- Node-schema check (`nodeSchema.ts`). Before every video run, each node's inputs are
+  compared with ComfyUI's `/object_info`. A node, input or link type that no longer matches
+  stops the run before anything is queued, with a message naming the node and the input.
+  - `npm run test:comfy-schema` checks every video graph against a running ComfyUI
+    (`-- --write-snapshot` also refreshes the offline snapshot).
+  - The regular tests check the same graphs against the saved snapshot
+    (`__fixtures__/objectInfo.video.json`).
+- Video jobs in the job folder: `"kind": "video"`, with `model` set to `wan-i2v`, `wan-t2v`
+  or `ltx`. They run in the same one-at-a-time queue, go through the same schema check, and
+  unknown keys still fail the job. A video job writes `<name>.mp4`, `<name>_poster.png` and
+  `result.json` to `done\<id>\`. Wan defaults to 832x480, 49 frames, 16 fps and 25 steps,
+  with at most 81 frames.
+- `"unbranded": true` on a job adds plain-uniform wording to the prompt: "plain unbranded
+  jersey with no manufacturer logo, no league shield, no patches, solid helmet with no
+  stripe and no decal". This is needed because FLUX ignores negative prompts.
 
 ### Phase 4: ComfyUI restarts, slow model loads and out-of-memory
 
@@ -78,6 +117,31 @@
   check.
 - The status light and the job chip ask the window to repaint whenever they change. After a
   GPU process stop, the window is repainted again 0.5, 2 and 5 seconds later.
+
+### A restart that cuts a batch short
+
+**Changed**
+
+- A batch that lost some of its images to a restart is no longer a plain success with fewer
+  images. The engine returns the images it has plus `incomplete: { missing, total }`, and
+  remembers which images already came back.
+- Job folder: once ComfyUI is back, the job runs once more and only the missing images are
+  generated. All images go to the one `done\<id>` folder, and `result.json` has
+  `attempts: 2`. If ComfyUI does not come back in time, or the second try fails, the job still
+  finishes with the images it has: `result.json` gets `missing: N` and a warning saying why.
+  A partial batch is never tried a third time.
+- Generate panel: the alert says "1 of 2 images are missing. Retry generates only those."
+  Retry reuses the run's resume key, so the images already shown are not generated again.
+  For a job run the alert says the job will generate them once ComfyUI is back.
+
+**Fixed**
+
+- An image that finished just before ComfyUI went down was lost from the job folder: the
+  window could not download it for the gallery while ComfyUI was down, so the done folder
+  had no copy to write ("the gallery did not keep a local copy of it"). Before writing
+  `done\<id>`, the job queue now reads such an image again from ComfyUI's `/view`. It
+  only reads from loopback addresses and only accepts PNGs. Once the retry is back, the
+  window also caches that image for its gallery record.
 
 ### Known issues
 
